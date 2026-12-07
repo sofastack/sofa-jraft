@@ -24,6 +24,7 @@ import java.nio.file.Paths;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -34,14 +35,22 @@ import org.apache.commons.io.FileUtils;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.rocksdb.TickerType;
+import org.rocksdb.WriteOptions;
 
 import com.alipay.sofa.jraft.Closure;
 import com.alipay.sofa.jraft.Status;
 import com.alipay.sofa.jraft.entity.LocalFileMetaOutter.LocalFileMeta;
 import com.alipay.sofa.jraft.rhea.StoreEngineHelper;
+import com.alipay.sofa.jraft.rhea.errors.StorageException;
 import com.alipay.sofa.jraft.rhea.metadata.Region;
+import com.alipay.sofa.jraft.rhea.options.MemoryDBOptions;
 import com.alipay.sofa.jraft.rhea.options.RocksDBOptions;
+import com.alipay.sofa.jraft.rhea.rocks.support.RocksStatistics;
+import com.alipay.sofa.jraft.rhea.serialization.Serializer;
+import com.alipay.sofa.jraft.rhea.serialization.Serializers;
 import com.alipay.sofa.jraft.rhea.storage.BaseKVStoreClosure;
+import com.alipay.sofa.jraft.rhea.storage.BatchRawKVStore;
 import com.alipay.sofa.jraft.rhea.storage.KVEntry;
 import com.alipay.sofa.jraft.rhea.storage.KVIterator;
 import com.alipay.sofa.jraft.rhea.storage.KVOperation;
@@ -52,6 +61,7 @@ import com.alipay.sofa.jraft.rhea.storage.KVStoreClosure;
 import com.alipay.sofa.jraft.rhea.storage.KVStoreSnapshotFile;
 import com.alipay.sofa.jraft.rhea.storage.KVStoreSnapshotFileFactory;
 import com.alipay.sofa.jraft.rhea.storage.LocalLock;
+import com.alipay.sofa.jraft.rhea.storage.MemoryRawKVStore;
 import com.alipay.sofa.jraft.rhea.storage.RawKVStore;
 import com.alipay.sofa.jraft.rhea.storage.RocksRawKVStore;
 import com.alipay.sofa.jraft.rhea.storage.Sequence;
@@ -72,8 +82,10 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 /**
  * RocksDB unit test, covering all interfaces in {@link RocksRawKVStore}.
@@ -619,6 +631,370 @@ public class RocksKVStoreTest extends BaseKVStoreTest {
         }
         this.kvStore.batchPutIfAbsent(kvStates);
         kvStates.forEach(kvState -> assertArrayEquals(kvState.getOp().getValue(), (byte[]) kvState.getDone().getData()));
+    }
+
+    @Test
+    public void batchCompareAndPutWithDuplicateKeysTest() {
+        for (final boolean sameKeyInstance : new boolean[] { true, false }) {
+            final byte[] key = makeKey("batch_cas_dup_" + sameKeyInstance);
+            final byte[] start = makeValue("start");
+            final byte[] a = makeValue("a");
+            final byte[] b = makeValue("b");
+            final byte[] c = makeValue("c");
+            this.kvStore.put(key, start, null);
+
+            final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+            kvStates.add(newState(KVOperation.createCompareAndPut(keyOf(key, sameKeyInstance), start, a)));
+            kvStates.add(newState(KVOperation.createCompareAndPut(keyOf(key, sameKeyInstance), start, b)));
+            kvStates.add(newState(KVOperation.createCompareAndPut(keyOf(key, sameKeyInstance), a, b)));
+            kvStates.add(newState(KVOperation.createCompareAndPut(keyOf(key, sameKeyInstance), a, c)));
+            kvStates.add(newState(KVOperation.createCompareAndPut(keyOf(key, sameKeyInstance), b, c)));
+            this.kvStore.batchCompareAndPut(kvStates);
+
+            assertResults(kvStates, true, false, true, false, true);
+            assertArrayEquals(c, getValue(this.kvStore, key));
+        }
+    }
+
+    @Test
+    public void batchCompareAndPutWithDeleteTest() {
+        final byte[] key = makeKey("batch_cas_delete");
+        final byte[] v0 = makeValue("v0");
+        final byte[] v1 = makeValue("v1");
+        final byte[] v2 = makeValue("v2");
+        this.kvStore.put(key, v0, null);
+
+        // KVOperation.createCompareAndPut rejects null, but compareAndPut treats a null update as a delete
+        final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+        kvStates.add(newState(new KVOperation(key, null, v0, KVOperation.COMPARE_PUT)));
+        kvStates.add(newState(KVOperation.createCompareAndPut(key.clone(), v0, v1)));
+        kvStates.add(newState(new KVOperation(key.clone(), v2, null, KVOperation.COMPARE_PUT)));
+        this.kvStore.batchCompareAndPut(kvStates);
+
+        assertResults(kvStates, true, false, true);
+        assertArrayEquals(v2, getValue(this.kvStore, key));
+    }
+
+    @Test
+    public void batchCompareAndPutChainAcrossSegmentsTest() {
+        final byte[] key = makeKey("batch_cas_segments");
+        final int size = RocksRawKVStore.MAX_BATCH_WRITE_SIZE * 2 + 1;
+        this.kvStore.put(key, makeValue("v0"), null);
+
+        final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+        final Object[] expected = new Object[size];
+        for (int i = 0; i < size; i++) {
+            final byte[] expect = makeValue("v" + i);
+            final byte[] update = makeValue("v" + (i + 1));
+            kvStates.add(newState(KVOperation.createCompareAndPut(keyOf(key, i % 2 == 0), expect, update)));
+            expected[i] = true;
+        }
+        this.kvStore.batchCompareAndPut(kvStates);
+
+        assertResults(kvStates, expected);
+        assertArrayEquals(makeValue("v" + size), getValue(this.kvStore, key));
+    }
+
+    @Test
+    public void batchPutIfAbsentWithDuplicateKeysTest() {
+        for (final boolean sameKeyInstance : new boolean[] { true, false }) {
+            final byte[] key = makeKey("batch_pia_dup_" + sameKeyInstance);
+            final byte[] v1 = makeValue("v1");
+            final byte[] v2 = makeValue("v2");
+            final byte[] v3 = makeValue("v3");
+
+            final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+            kvStates.add(newState(KVOperation.createPutIfAbsent(keyOf(key, sameKeyInstance), v1)));
+            kvStates.add(newState(KVOperation.createPutIfAbsent(keyOf(key, sameKeyInstance), v2)));
+            kvStates.add(newState(KVOperation.createPutIfAbsent(keyOf(key, sameKeyInstance), v3)));
+            final long keysRead = RocksStatistics.getTickerCount(this.kvStore, TickerType.NUMBER_MULTIGET_KEYS_READ);
+            this.kvStore.batchPutIfAbsent(kvStates);
+
+            assertEquals(keysRead + 1,
+                RocksStatistics.getTickerCount(this.kvStore, TickerType.NUMBER_MULTIGET_KEYS_READ));
+            assertResults(kvStates, null, v1, v1);
+            assertArrayEquals(v1, getValue(this.kvStore, key));
+
+            final Object secondResult = kvStates.get(1).getDone().getData();
+            final Object thirdResult = kvStates.get(2).getDone().getData();
+            assertNotSame(v1, secondResult);
+            assertNotSame(v1, thirdResult);
+            assertNotSame(secondResult, thirdResult);
+        }
+    }
+
+    @Test
+    public void batchGetAndPutWithDuplicateKeysTest() {
+        for (final boolean sameKeyInstance : new boolean[] { true, false }) {
+            final byte[] key = makeKey("batch_gap_dup_" + sameKeyInstance);
+            final byte[] v0 = makeValue("v0");
+            final byte[] v1 = makeValue("v1");
+            final byte[] v2 = makeValue("v2");
+            final byte[] v3 = makeValue("v3");
+            this.kvStore.put(key, v0, null);
+
+            final byte[][] storedOnFirstCallback = new byte[1][];
+            final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+            kvStates.add(KVState.of(KVOperation.createGetAndPut(keyOf(key, sameKeyInstance), v1),
+                new CountingClosure() {
+                    @Override
+                    public void run(final Status status) {
+                        super.run(status);
+                        storedOnFirstCallback[0] = getValue(kvStore, key);
+                    }
+                }));
+            kvStates.add(newState(KVOperation.createGetAndPut(keyOf(key, sameKeyInstance), v2)));
+            kvStates.add(newState(KVOperation.createGetAndPut(keyOf(key, sameKeyInstance), v3)));
+            this.kvStore.batchGetAndPut(kvStates);
+
+            assertResults(kvStates, v0, v1, v2);
+            assertArrayEquals(v3, storedOnFirstCallback[0]);
+            assertArrayEquals(v3, getValue(this.kvStore, key));
+
+            v1[0]++;
+            assertArrayEquals(makeValue("v1"), (byte[]) kvStates.get(1).getDone().getData());
+        }
+    }
+
+    @Test
+    public void batchGetAndPutWithSharedClosureTest() {
+        final byte[] key1 = makeKey("batch_gap_shared_1");
+        final byte[] key2 = makeKey("batch_gap_shared_2");
+        final byte[] a = makeValue("a");
+        final byte[] b = makeValue("b");
+        this.kvStore.put(key1, a, null);
+        this.kvStore.put(key2, b, null);
+
+        final List<byte[]> results = Lists.newArrayList();
+        final KVStoreClosure closure = new BaseKVStoreClosure() {
+            @Override
+            public void run(final Status status) {
+                assertTrue(status.isOk());
+                results.add((byte[]) getData());
+            }
+        };
+        final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+        kvStates.add(KVState.of(KVOperation.createGetAndPut(key1, makeValue("c")), closure));
+        kvStates.add(KVState.of(KVOperation.createGetAndPut(key2, makeValue("c")), closure));
+        this.kvStore.batchGetAndPut(kvStates);
+
+        assertEquals(2, results.size());
+        assertArrayEquals(a, results.get(0));
+        assertArrayEquals(b, results.get(1));
+    }
+
+    @Test
+    public void batchGetAndPutWithFailedWriteTest() {
+        final byte[] key = makeKey("batch_gap_failed_write");
+        final byte[] v0 = makeValue("v0");
+        this.kvStore.put(key, v0, null);
+
+        // RocksDB rejects sync writes without WAL, while reads still succeed
+        final WriteOptions writeOptions = TestUtil.getByName(this.kvStore, "writeOptions", WriteOptions.class);
+        writeOptions.setDisableWAL(true).setSync(true);
+        final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+        kvStates.add(newState(KVOperation.createGetAndPut(key, makeValue("v1"))));
+        kvStates.add(newState(KVOperation.createGetAndPut(key, makeValue("v2"))));
+        try {
+            this.kvStore.batchGetAndPut(kvStates);
+            fail("the write should fail");
+        } catch (final StorageException ignored) {
+            // expected
+        }
+
+        for (final KVState kvState : kvStates) {
+            assertEquals(0, ((CountingClosure) kvState.getDone()).runCount);
+        }
+        assertArrayEquals(v0, getValue(this.kvStore, key));
+    }
+
+    /**
+     * Follower replay has no closures and deserializes a distinct key array for every log entry.
+     */
+    @Test
+    public void batchWithDuplicateKeysOnFollowerTest() {
+        final byte[] casKey = makeKey("follower_cas");
+        final byte[] piaKey = makeKey("follower_pia");
+        final byte[] gapKey = makeKey("follower_gap");
+        final byte[] start = makeValue("start");
+        final byte[] a = makeValue("a");
+        final byte[] b = makeValue("b");
+        this.kvStore.put(casKey, start, null);
+
+        final KVStateOutputList casStates = KVStateOutputList.newInstance();
+        casStates.add(KVState.of(KVOperation.createCompareAndPut(casKey.clone(), start, a), null));
+        casStates.add(KVState.of(KVOperation.createCompareAndPut(casKey.clone(), start, b), null));
+        this.kvStore.batchCompareAndPut(casStates);
+        assertArrayEquals(a, getValue(this.kvStore, casKey));
+
+        final KVStateOutputList piaStates = KVStateOutputList.newInstance();
+        piaStates.add(KVState.of(KVOperation.createPutIfAbsent(piaKey.clone(), a), null));
+        piaStates.add(KVState.of(KVOperation.createPutIfAbsent(piaKey.clone(), b), null));
+        this.kvStore.batchPutIfAbsent(piaStates);
+        assertArrayEquals(a, getValue(this.kvStore, piaKey));
+
+        final KVStateOutputList gapStates = KVStateOutputList.newInstance();
+        gapStates.add(KVState.of(KVOperation.createGetAndPut(gapKey.clone(), a), null));
+        gapStates.add(KVState.of(KVOperation.createGetAndPut(gapKey.clone(), b), null));
+        this.kvStore.batchGetAndPut(gapStates);
+        assertArrayEquals(b, getValue(this.kvStore, gapKey));
+    }
+
+    /**
+     * Random batches with duplicate keys must match one-by-one execution on RocksDB and the
+     * memory store, both in every closure result and in the final state.
+     */
+    @Test
+    public void batchMatchesSequentialExecutionTest() throws Exception {
+        final RocksRawKVStore sequentialStore = new RocksRawKVStore("sequential");
+        final RocksDBOptions sequentialOptions = new RocksDBOptions();
+        final File sequentialPath = getTempDir();
+        sequentialOptions.setDbPath(sequentialPath.getAbsolutePath());
+        final MemoryRawKVStore memoryStore = new MemoryRawKVStore();
+        try {
+            assertTrue(sequentialStore.init(sequentialOptions));
+            assertTrue(memoryStore.init(new MemoryDBOptions()));
+            final byte[][] keys = new byte[4][];
+            final byte[][] values = new byte[4][];
+            for (int i = 0; i < keys.length; i++) {
+                keys[i] = makeKey("diff_key_" + i);
+                values[i] = makeValue("diff_value_" + i);
+            }
+            final byte[] types = { KVOperation.COMPARE_PUT, KVOperation.PUT_IF_ABSENT, KVOperation.GET_PUT };
+            final Serializer serializer = Serializers.getDefault();
+            final Random random = new Random(1284);
+            for (int round = 0; round < 200; round++) {
+                final byte type = types[random.nextInt(types.length)];
+                final int size = random.nextInt(3) == 0 ? 1 + random.nextInt(RocksRawKVStore.MAX_BATCH_WRITE_SIZE * 2)
+                    : 1 + random.nextInt(8);
+                final KVStateOutputList batchStates = KVStateOutputList.newInstance();
+                final KVStateOutputList sequentialStates = KVStateOutputList.newInstance();
+                final KVStateOutputList memoryStates = KVStateOutputList.newInstance();
+                for (int i = 0; i < size; i++) {
+                    final byte[] key = keyOf(keys[random.nextInt(keys.length)], random.nextBoolean());
+                    final KVOperation op = randomOp(random, type, key, values);
+                    // like a follower, the reference stores get their own copy of the operation
+                    final byte[] log = serializer.writeObject(op);
+                    batchStates.add(newState(op));
+                    sequentialStates.add(newState(serializer.readObject(log, KVOperation.class)));
+                    memoryStates.add(newState(serializer.readObject(log, KVOperation.class)));
+                }
+                applyBatch(this.kvStore, type, batchStates);
+                for (final KVState kvState : sequentialStates) {
+                    applyOne(sequentialStore, kvState);
+                }
+                applyBatch(memoryStore, type, memoryStates);
+
+                final String message = "round " + round;
+                for (int i = 0; i < size; i++) {
+                    final Object expected = resultOf(sequentialStates.get(i).getDone(), message);
+                    assertSameResult(message + ", op " + i, expected, resultOf(batchStates.get(i).getDone(), message));
+                    assertSameResult(message + ", op " + i, expected, resultOf(memoryStates.get(i).getDone(), message));
+                }
+                for (final byte[] key : keys) {
+                    final byte[] expected = getValue(sequentialStore, key);
+                    assertArrayEquals(message, expected, getValue(this.kvStore, key));
+                    assertArrayEquals(message, expected, getValue(memoryStore, key));
+                }
+            }
+        } finally {
+            sequentialStore.shutdown();
+            memoryStore.shutdown();
+            FileUtils.forceDelete(sequentialPath);
+        }
+    }
+
+    private static KVOperation randomOp(final Random random, final byte type, final byte[] key, final byte[][] values) {
+        final byte[] value = values[random.nextInt(values.length)];
+        switch (type) {
+            case KVOperation.COMPARE_PUT:
+                final byte[] expect = random.nextInt(5) == 0 ? null : values[random.nextInt(values.length)];
+                final byte[] update = random.nextInt(5) == 0 ? null : value;
+                return new KVOperation(key, update, expect, KVOperation.COMPARE_PUT);
+            case KVOperation.PUT_IF_ABSENT:
+                return KVOperation.createPutIfAbsent(key, value);
+            default:
+                return KVOperation.createGetAndPut(key, value);
+        }
+    }
+
+    private static void applyBatch(final BatchRawKVStore<?> store, final byte type, final KVStateOutputList kvStates) {
+        switch (type) {
+            case KVOperation.COMPARE_PUT:
+                store.batchCompareAndPut(kvStates);
+                break;
+            case KVOperation.PUT_IF_ABSENT:
+                store.batchPutIfAbsent(kvStates);
+                break;
+            default:
+                store.batchGetAndPut(kvStates);
+        }
+    }
+
+    private static void applyOne(final RawKVStore store, final KVState kvState) {
+        final KVOperation op = kvState.getOp();
+        switch (op.getOp()) {
+            case KVOperation.COMPARE_PUT:
+                store.compareAndPut(op.getKey(), op.getExpect(), op.getValue(), kvState.getDone());
+                break;
+            case KVOperation.PUT_IF_ABSENT:
+                store.putIfAbsent(op.getKey(), op.getValue(), kvState.getDone());
+                break;
+            default:
+                store.getAndPut(op.getKey(), op.getValue(), kvState.getDone());
+        }
+    }
+
+    private static byte[] keyOf(final byte[] key, final boolean sameInstance) {
+        return sameInstance ? key : key.clone();
+    }
+
+    private static KVState newState(final KVOperation op) {
+        return KVState.of(op, new CountingClosure());
+    }
+
+    private static Object resultOf(final KVStoreClosure done, final String message) {
+        final CountingClosure closure = (CountingClosure) done;
+        assertEquals(message, 1, closure.runCount);
+        assertTrue(message, closure.status.isOk());
+        return closure.result;
+    }
+
+    private static void assertResults(final List<KVState> kvStates, final Object... expected) {
+        assertEquals(expected.length, kvStates.size());
+        for (int i = 0; i < expected.length; i++) {
+            final String message = "op " + i;
+            assertSameResult(message, expected[i], resultOf(kvStates.get(i).getDone(), message));
+        }
+    }
+
+    private static void assertSameResult(final String message, final Object expected, final Object actual) {
+        if (expected instanceof byte[] || actual instanceof byte[]) {
+            assertArrayEquals(message, (byte[]) expected, (byte[]) actual);
+        } else {
+            assertEquals(message, expected, actual);
+        }
+    }
+
+    private static byte[] getValue(final RawKVStore store, final byte[] key) {
+        final CountingClosure closure = new CountingClosure();
+        store.get(key, closure);
+        return (byte[]) resultOf(closure, "get");
+    }
+
+    private static class CountingClosure extends BaseKVStoreClosure {
+
+        private int    runCount;
+        private Status status;
+        private Object result;
+
+        @Override
+        public void run(final Status status) {
+            this.runCount++;
+            this.status = status;
+            final Object data = getData();
+            this.result = data instanceof byte[] ? ((byte[]) data).clone() : data;
+        }
     }
 
     /**

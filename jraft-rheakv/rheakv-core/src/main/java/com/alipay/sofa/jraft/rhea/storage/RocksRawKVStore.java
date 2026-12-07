@@ -23,8 +23,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -279,6 +281,34 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
         return resultMap;
     }
 
+    private Map<ByteArray, byte[]> multiGetAsByteArrayMap(final List<byte[]> keys) throws RocksDBException {
+        final List<byte[]> rawList = this.db.multiGetAsList(keys);
+        final Map<ByteArray, byte[]> resultMap = Maps.newHashMapWithExpectedSize(rawList.size());
+        int index = 0;
+        for (final byte[] value : rawList) {
+            resultMap.put(ByteArray.wrap(keys.get(index)), value);
+            index++;
+        }
+        return resultMap;
+    }
+
+    private Map<ByteArray, byte[]> multiGetDistinctKeys(final List<KVState> segment) throws RocksDBException {
+        final Set<ByteArray> distinctKeys = new HashSet<>();
+        final List<byte[]> keys = Lists.newArrayListWithCapacity(segment.size());
+        for (final KVState kvState : segment) {
+            final byte[] key = kvState.getOp().getKey();
+            if (distinctKeys.add(ByteArray.wrap(key))) {
+                keys.add(key);
+            }
+        }
+        return multiGetAsByteArrayMap(keys);
+    }
+
+    private static byte[] copyPrevValue(final KVStoreClosure closure, final byte[] prevVal) {
+        // within a batch, prevVal may be shared with other closures or be an earlier operation's input
+        return closure == null || prevVal == null ? null : prevVal.clone();
+    }
+
     @Override
     public void multiGet(final List<byte[]> keys, @SuppressWarnings("unused") final boolean readOnlySafe,
                          final KVStoreClosure closure) {
@@ -286,14 +316,7 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
         final Lock readLock = this.readWriteLock.readLock();
         readLock.lock();
         try {
-            final List<byte[]> rawList = this.db.multiGetAsList(keys);
-            final Map<ByteArray, byte[]> resultMap = Maps.newHashMapWithExpectedSize(rawList.size());
-            int index = 0;
-            for (final byte[] value : rawList) {
-                resultMap.put(ByteArray.wrap(keys.get(index)), value);
-                index++;
-            }
-            setSuccess(closure, resultMap);
+            setSuccess(closure, multiGetAsByteArrayMap(keys));
         } catch (final Exception e) {
             LOG.error("Fail to [MULTI_GET], key size: [{}], {}.", keys.size(), StackTraceUtil.stackTrace(e));
             setFailure(closure, "Fail to [MULTI_GET]");
@@ -574,18 +597,21 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
         try {
             Partitions.manyToOne(kvStates, MAX_BATCH_WRITE_SIZE, (Function<List<KVState>, Void>) segment -> {
                 try (final WriteBatch batch = new WriteBatch()) {
-                    final List<byte[]> keys = Lists.newArrayListWithCapacity(segment.size());
+                    final Map<ByteArray, byte[]> currentValues = multiGetDistinctKeys(segment);
+                    final List<byte[]> prevVals = Lists.newArrayListWithCapacity(segment.size());
                     for (final KVState kvState : segment) {
                         final KVOperation op = kvState.getOp();
                         final byte[] key = op.getKey();
-                        keys.add(key);
-                        batch.put(key, op.getValue());
+                        final byte[] value = op.getValue();
+                        final byte[] prevVal = currentValues.put(ByteArray.wrap(key), value);
+                        batch.put(key, value);
+                        prevVals.add(copyPrevValue(kvState.getDone(), prevVal));
                     }
-                    // first, get prev values
-                    final Map<byte[], byte[]> prevValMap = multiGetAsMap(keys);
                     this.db.write(this.writeOptions, batch);
+                    int index = 0;
                     for (final KVState kvState : segment) {
-                        setSuccess(kvState.getDone(), prevValMap.get(kvState.getOp().getKey()));
+                        setSuccess(kvState.getDone(), prevVals.get(index));
+                        index++;
                     }
                 } catch (final Exception e) {
                     LOG.error("Failed to [BATCH_GET_PUT], [size = {}] {}.", segment.size(),
@@ -641,21 +667,21 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
         try {
             Partitions.manyToOne(kvStates, MAX_BATCH_WRITE_SIZE, (Function<List<KVState>, Void>) segment -> {
                 try (final WriteBatch batch = new WriteBatch()) {
-                    final Map<byte[], byte[]> expects = Maps.newHashMapWithExpectedSize(segment.size());
-                    final Map<byte[], byte[]> updates = Maps.newHashMapWithExpectedSize(segment.size());
+                    final Map<ByteArray, byte[]> currentValues = multiGetDistinctKeys(segment);
                     for (final KVState kvState : segment) {
                         final KVOperation op = kvState.getOp();
                         final byte[] key = op.getKey();
                         final byte[] expect = op.getExpect();
                         final byte[] update = op.getValue();
-                        expects.put(key, expect);
-                        updates.put(key, update);
-                    }
-                    final Map<byte[], byte[]> prevValMap = multiGetAsMap(Lists.newArrayList(expects.keySet()));
-                    for (final KVState kvState : segment) {
-                        final byte[] key = kvState.getOp().getKey();
-                        if (Arrays.equals(expects.get(key), prevValMap.get(key))) {
-                            batch.put(key, updates.get(key));
+                        final ByteArray wrappedKey = ByteArray.wrap(key);
+                        final byte[] actual = currentValues.get(wrappedKey);
+                        if (Arrays.equals(expect, actual)) {
+                            if (update == null) {
+                                batch.delete(key);
+                            } else {
+                                batch.put(key, update);
+                            }
+                            currentValues.put(wrappedKey, update);
                             setData(kvState.getDone(), Boolean.TRUE);
                         } else {
                             setData(kvState.getDone(), Boolean.FALSE);
@@ -821,23 +847,18 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
         try {
             Partitions.manyToOne(kvStates, MAX_BATCH_WRITE_SIZE, (Function<List<KVState>, Void>) segment -> {
                 try (final WriteBatch batch = new WriteBatch()) {
-                    final List<byte[]> keys = Lists.newArrayListWithCapacity(segment.size());
-                    final Map<byte[], byte[]> values = Maps.newHashMapWithExpectedSize(segment.size());
+                    final Map<ByteArray, byte[]> currentValues = multiGetDistinctKeys(segment);
                     for (final KVState kvState : segment) {
                         final KVOperation op = kvState.getOp();
                         final byte[] key = op.getKey();
                         final byte[] value = op.getValue();
-                        keys.add(key);
-                        values.put(key, value);
-                    }
-                    final Map<byte[], byte[]> prevValMap = this.multiGetAsMap(keys);
-                    for (final KVState kvState : segment) {
-                        final byte[] key = kvState.getOp().getKey();
-                        final byte[] prevVal = prevValMap.get(key);
+                        final ByteArray wrappedKey = ByteArray.wrap(key);
+                        final byte[] prevVal = currentValues.get(wrappedKey);
                         if (prevVal == null) {
-                            batch.put(key, values.get(key));
+                            batch.put(key, value);
+                            currentValues.put(wrappedKey, value);
                         }
-                        setData(kvState.getDone(), prevVal);
+                        setData(kvState.getDone(), copyPrevValue(kvState.getDone(), prevVal));
                     }
                     if (batch.count() > 0) {
                         this.db.write(this.writeOptions, batch);
