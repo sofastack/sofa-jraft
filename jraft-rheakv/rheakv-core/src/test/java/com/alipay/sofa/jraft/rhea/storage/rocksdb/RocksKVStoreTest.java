@@ -808,6 +808,107 @@ public class RocksKVStoreTest extends BaseKVStoreTest {
         assertArrayEquals(v0, getValue(this.kvStore, key));
     }
 
+    @Test
+    public void batchCompareAndPutWithSharedClosureTest() {
+        final byte[] key = makeKey("batch_cas_shared");
+        final byte[] start = makeValue("start");
+        final byte[] a = makeValue("a");
+        final byte[] b = makeValue("b");
+        this.kvStore.put(key, start, null);
+
+        final List<Boolean> results = Lists.newArrayList();
+        final KVStoreClosure closure = new BaseKVStoreClosure() {
+            @Override
+            public void run(final Status status) {
+                assertTrue(status.isOk());
+                results.add((Boolean) getData());
+            }
+        };
+        final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+        kvStates.add(KVState.of(KVOperation.createCompareAndPut(key, start, a), closure));
+        kvStates.add(KVState.of(KVOperation.createCompareAndPut(key.clone(), start, b), closure));
+        this.kvStore.batchCompareAndPut(kvStates);
+
+        assertEquals(2, results.size());
+        assertEquals(Boolean.TRUE, results.get(0));
+        assertEquals(Boolean.FALSE, results.get(1));
+        assertArrayEquals(a, getValue(this.kvStore, key));
+    }
+
+    @Test
+    public void batchCompareAndPutWithFailedWriteTest() {
+        final byte[] key = makeKey("batch_cas_failed_write");
+        final byte[] v0 = makeValue("v0");
+        final byte[] v1 = makeValue("v1");
+        this.kvStore.put(key, v0, null);
+
+        final WriteOptions writeOptions = TestUtil.getByName(this.kvStore, "writeOptions", WriteOptions.class);
+        writeOptions.setDisableWAL(true).setSync(true);
+        final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+        kvStates.add(newState(KVOperation.createCompareAndPut(key, v0, v1)));
+        kvStates.add(newState(KVOperation.createCompareAndPut(key, v1, makeValue("v2"))));
+        try {
+            this.kvStore.batchCompareAndPut(kvStates);
+            fail("the write should fail");
+        } catch (final StorageException ignored) {
+            // expected
+        }
+
+        for (final KVState kvState : kvStates) {
+            assertEquals(0, ((CountingClosure) kvState.getDone()).runCount);
+            assertNull(kvState.getDone().getData());
+        }
+        assertArrayEquals(v0, getValue(this.kvStore, key));
+    }
+
+    @Test
+    public void batchPutIfAbsentWithSharedClosureTest() {
+        final byte[] key = makeKey("batch_pia_shared");
+        final byte[] a = makeValue("a");
+        final byte[] b = makeValue("b");
+
+        final List<byte[]> results = Lists.newArrayList();
+        final KVStoreClosure closure = new BaseKVStoreClosure() {
+            @Override
+            public void run(final Status status) {
+                assertTrue(status.isOk());
+                results.add((byte[]) getData());
+            }
+        };
+        final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+        kvStates.add(KVState.of(KVOperation.createPutIfAbsent(key, a), closure));
+        kvStates.add(KVState.of(KVOperation.createPutIfAbsent(key.clone(), b), closure));
+        this.kvStore.batchPutIfAbsent(kvStates);
+
+        assertEquals(2, results.size());
+        assertNull(results.get(0));
+        assertArrayEquals(a, results.get(1));
+        assertArrayEquals(a, getValue(this.kvStore, key));
+    }
+
+    @Test
+    public void batchPutIfAbsentWithFailedWriteTest() {
+        final byte[] key = makeKey("batch_pia_failed_write");
+
+        final WriteOptions writeOptions = TestUtil.getByName(this.kvStore, "writeOptions", WriteOptions.class);
+        writeOptions.setDisableWAL(true).setSync(true);
+        final KVStateOutputList kvStates = KVStateOutputList.newInstance();
+        kvStates.add(newState(KVOperation.createPutIfAbsent(key, makeValue("v1"))));
+        kvStates.add(newState(KVOperation.createPutIfAbsent(key, makeValue("v2"))));
+        try {
+            this.kvStore.batchPutIfAbsent(kvStates);
+            fail("the write should fail");
+        } catch (final StorageException ignored) {
+            // expected
+        }
+
+        for (final KVState kvState : kvStates) {
+            assertEquals(0, ((CountingClosure) kvState.getDone()).runCount);
+            assertNull(kvState.getDone().getData());
+        }
+        assertNull(getValue(this.kvStore, key));
+    }
+
     /**
      * Follower replay has no closures and deserializes a distinct key array for every log entry.
      */

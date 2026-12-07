@@ -668,6 +668,8 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
             Partitions.manyToOne(kvStates, MAX_BATCH_WRITE_SIZE, (Function<List<KVState>, Void>) segment -> {
                 try (final WriteBatch batch = new WriteBatch()) {
                     final Map<ByteArray, byte[]> currentValues = multiGetDistinctKeys(segment);
+                    final boolean[] results = new boolean[segment.size()];
+                    int index = 0;
                     for (final KVState kvState : segment) {
                         final KVOperation op = kvState.getOp();
                         final byte[] key = op.getKey();
@@ -682,16 +684,17 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
                                 batch.put(key, update);
                             }
                             currentValues.put(wrappedKey, update);
-                            setData(kvState.getDone(), Boolean.TRUE);
-                        } else {
-                            setData(kvState.getDone(), Boolean.FALSE);
+                            results[index] = true;
                         }
+                        index++;
                     }
                     if (batch.count() > 0) {
                         this.db.write(this.writeOptions, batch);
                     }
+                    index = 0;
                     for (final KVState kvState : segment) {
-                        setSuccess(kvState.getDone(), getData(kvState.getDone()));
+                        setSuccess(kvState.getDone(), results[index]);
+                        index++;
                     }
                 } catch (final Exception e) {
                     LOG.error("Failed to [BATCH_COMPARE_PUT], [size = {}] {}.", segment.size(),
@@ -848,6 +851,7 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
             Partitions.manyToOne(kvStates, MAX_BATCH_WRITE_SIZE, (Function<List<KVState>, Void>) segment -> {
                 try (final WriteBatch batch = new WriteBatch()) {
                     final Map<ByteArray, byte[]> currentValues = multiGetDistinctKeys(segment);
+                    final List<byte[]> prevVals = Lists.newArrayListWithCapacity(segment.size());
                     for (final KVState kvState : segment) {
                         final KVOperation op = kvState.getOp();
                         final byte[] key = op.getKey();
@@ -858,13 +862,15 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
                             batch.put(key, value);
                             currentValues.put(wrappedKey, value);
                         }
-                        setData(kvState.getDone(), copyPrevValue(kvState.getDone(), prevVal));
+                        prevVals.add(copyPrevValue(kvState.getDone(), prevVal));
                     }
                     if (batch.count() > 0) {
                         this.db.write(this.writeOptions, batch);
                     }
+                    int index = 0;
                     for (final KVState kvState : segment) {
-                        setSuccess(kvState.getDone(), getData(kvState.getDone()));
+                        setSuccess(kvState.getDone(), prevVals.get(index));
+                        index++;
                     }
                 } catch (final Exception e) {
                     LOG.error("Failed to [BATCH_PUT_IF_ABSENT], [size = {}] {}.", segment.size(),
