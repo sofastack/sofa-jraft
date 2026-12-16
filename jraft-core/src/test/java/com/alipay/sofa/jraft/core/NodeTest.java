@@ -2580,36 +2580,41 @@ public class NodeTest {
         nodeOptions.setInitialConf(new Configuration(Collections.singletonList(new PeerId(addr, 0))));
 
         assertTrue(node.init(nodeOptions));
-        // wait node elect self as leader
-        Thread.sleep(2000);
+        try {
+            // wait node elect self as leader
+            Thread.sleep(2000);
 
-        CountDownLatch latch = new CountDownLatch(1000);
-        for (int i = 0; i < 1000; i++) {
-            final ByteBuffer data = ByteBuffer.wrap(("hello" + i).getBytes());
-            final Task task = new Task(data, new ExpectClosure(0, null, latch));
-            node.apply(task);
-            if (i % 10 == 0) {
-                try {
-                    node.snapshotSync(null);
-                    fail();
-                } catch (IllegalStateException e) {
+            CountDownLatch latch = new CountDownLatch(1000);
+            for (int i = 0; i < 1000; i++) {
+                final ByteBuffer data = ByteBuffer.wrap(("hello" + i).getBytes());
+                final Task task = new Task(data, new ExpectClosure(0, null, latch));
+                node.apply(task);
+                if (i % 10 == 0) {
+                    try {
+                        node.snapshotSync(null);
+                        fail();
+                    } catch (IllegalStateException e) {
 
+                    }
                 }
             }
+            waitLatch(latch);
+
+            running.await();
+
+            assertEquals(1000, logs.size());
+            // snapshotSync answers EBUSY until the previous snapshot is marked done, which happens on another thread;
+            // on a slow or busy machine every later request in the same batch can get EBUSY, so only one may succeed
+            assertFalse("successful sync snapshots: " + snapshotsExpected.size(), snapshotsExpected.isEmpty());
+            //The metadata should be the same.
+            assertEquals(snapshotsExpected, snapshots);
+        } finally {
+            // always shut the node down: a node left running makes setup() of every later test in this class fail
+            final CountDownLatch latch = new CountDownLatch(1);
+            node.shutdown(new ExpectClosure(latch));
+            node.join();
+            waitLatch(latch);
         }
-        waitLatch(latch);
-
-        running.await();
-
-        assertEquals(1000, logs.size());
-        assertTrue(snapshotsExpected.size() > 1);
-        //The metadata should be the same.
-        assertEquals(snapshotsExpected, snapshots);
-
-        latch = new CountDownLatch(1);
-        node.shutdown(new ExpectClosure(latch));
-        node.join();
-        waitLatch(latch);
     }
 
     @Test

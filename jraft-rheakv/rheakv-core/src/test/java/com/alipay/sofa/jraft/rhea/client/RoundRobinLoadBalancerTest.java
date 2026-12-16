@@ -17,6 +17,7 @@
 package com.alipay.sofa.jraft.rhea.client;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -29,6 +30,8 @@ import com.alipay.sofa.jraft.rhea.util.Lists;
  */
 public class RoundRobinLoadBalancerTest {
 
+    private static final AtomicLong UNUSED_REGION_IDS = new AtomicLong(Long.MAX_VALUE);
+
     @Test
     public void selectTest() {
         List<Integer> elements = Lists.newArrayList();
@@ -37,11 +40,15 @@ public class RoundRobinLoadBalancerTest {
         elements.add(2);
         elements.add(3);
         elements.add(4);
-        RoundRobinLoadBalancer balancer1 = RoundRobinLoadBalancer.getInstance(1);
+        // getInstance keeps one balancer per region id for the life of the JVM, so the balancers of fixed ids may
+        // already have been advanced by an earlier run or another test; use region ids that nothing else uses
+        final long regionId1 = UNUSED_REGION_IDS.getAndDecrement();
+        final long regionId2 = UNUSED_REGION_IDS.getAndDecrement();
+        RoundRobinLoadBalancer balancer1 = RoundRobinLoadBalancer.getInstance(regionId1);
         Assert.assertEquals(0, balancer1.select(elements).intValue());
         Assert.assertEquals(1, balancer1.select(elements).intValue());
 
-        RoundRobinLoadBalancer balancer2 = RoundRobinLoadBalancer.getInstance(2);
+        RoundRobinLoadBalancer balancer2 = RoundRobinLoadBalancer.getInstance(regionId2);
         Assert.assertEquals(0, balancer2.select(elements).intValue());
         Assert.assertEquals(1, balancer2.select(elements).intValue());
         Assert.assertEquals(2, balancer2.select(elements).intValue());
