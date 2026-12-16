@@ -16,6 +16,7 @@
  */
 package com.alipay.sofa.jraft.util;
 
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -59,8 +60,11 @@ public class ThreadPoolsFactoryTest extends TestCase {
 
     @Test
     public void testCustomExecutor() {
-        ThreadPoolsFactory.registerThreadPool(GROUP_ID_003, customExecutor);
-        ThreadPoolExecutor executor = ThreadPoolsFactory.getExecutor(GROUP_ID_003);
+        // ThreadPoolsFactory keeps registrations for the life of the JVM and has no way to remove one, so use a
+        // group id no earlier run has registered; otherwise a second run in the same JVM fails with "already registered"
+        final String groupId = GROUP_ID_003 + "-" + UUID.randomUUID();
+        ThreadPoolsFactory.registerThreadPool(groupId, customExecutor);
+        ThreadPoolExecutor executor = ThreadPoolsFactory.getExecutor(groupId);
         Assert.assertEquals(executor, customExecutor);
     }
 
