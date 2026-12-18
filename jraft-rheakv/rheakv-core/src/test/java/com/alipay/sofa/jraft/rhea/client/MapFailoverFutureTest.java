@@ -17,6 +17,7 @@
 package com.alipay.sofa.jraft.rhea.client;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -58,7 +59,7 @@ public class MapFailoverFutureTest {
         for (int i = start; i < end; i++) {
             expectedList.add(i);
         }
-        Assert.assertArrayEquals(expectedList.toArray(), resultList.keySet().toArray());
+        Assert.assertEquals(new HashSet<>(expectedList), resultList.keySet());
         System.out.println("all result=" + resultList);
     }
 

@@ -36,7 +36,6 @@ import com.alipay.sofa.jraft.option.CliOptions;
 import com.alipay.sofa.jraft.rpc.impl.cli.CliClientServiceImpl;
 import com.alipay.sofa.jraft.test.TestUtils;
 
-import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -155,7 +154,7 @@ public class RouteTableTest {
         final Status st = rt.refreshConfiguration(cliClientService, groupId, 10000);
         assertTrue(st.isOk());
         final Configuration newCnf = rt.getConfiguration(groupId);
-        assertArrayEquals(new HashSet<>(cluster.getPeers()).toArray(), new HashSet<>(newCnf.getPeerSet()).toArray());
+        assertEquals(new HashSet<>(cluster.getPeers()), newCnf.getPeerSet());
     }
 
     @Test

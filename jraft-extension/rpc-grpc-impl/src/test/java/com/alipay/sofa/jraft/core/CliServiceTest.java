@@ -48,7 +48,6 @@ import com.alipay.sofa.jraft.entity.Task;
 import com.alipay.sofa.jraft.option.CliOptions;
 import com.alipay.sofa.jraft.test.TestUtils;
 
-import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
@@ -292,8 +291,7 @@ public class CliServiceTest {
     public void testGetPeers() throws Exception {
         PeerId leader = this.cluster.getLeader().getNodeId().getPeerId();
         assertNotNull(leader);
-        assertArrayEquals(this.conf.getPeerSet().toArray(),
-            new HashSet<>(this.cliService.getPeers(this.groupId, this.conf)).toArray());
+        assertEquals(this.conf.getPeerSet(), new HashSet<>(this.cliService.getPeers(this.groupId, this.conf)));
 
         // stop one peer
         final List<PeerId> peers = this.conf.getPeers();
@@ -303,8 +301,7 @@ public class CliServiceTest {
 
         leader = this.cluster.getLeader().getNodeId().getPeerId();
         assertNotNull(leader);
-        assertArrayEquals(this.conf.getPeerSet().toArray(),
-            new HashSet<>(this.cliService.getPeers(this.groupId, this.conf)).toArray());
+        assertEquals(this.conf.getPeerSet(), new HashSet<>(this.cliService.getPeers(this.groupId, this.conf)));
 
         this.cluster.stopAll();
 
@@ -320,8 +317,7 @@ public class CliServiceTest {
     public void testGetAlivePeers() throws Exception {
         PeerId leader = this.cluster.getLeader().getNodeId().getPeerId();
         assertNotNull(leader);
-        assertArrayEquals(this.conf.getPeerSet().toArray(),
-            new HashSet<>(this.cliService.getAlivePeers(this.groupId, this.conf)).toArray());
+        assertEquals(this.conf.getPeerSet(), new HashSet<>(this.cliService.getAlivePeers(this.groupId, this.conf)));
 
         // stop one peer
         final List<PeerId> peers = this.conf.getPeers();
@@ -334,8 +330,7 @@ public class CliServiceTest {
 
         leader = this.cluster.getLeader().getNodeId().getPeerId();
         assertNotNull(leader);
-        assertArrayEquals(new HashSet<>(peers).toArray(),
-            new HashSet<>(this.cliService.getAlivePeers(this.groupId, this.conf)).toArray());
+        assertEquals(new HashSet<>(peers), new HashSet<>(this.cliService.getAlivePeers(this.groupId, this.conf)));
 
         this.cluster.stopAll();
 
