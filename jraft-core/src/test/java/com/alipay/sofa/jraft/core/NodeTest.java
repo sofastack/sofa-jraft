@@ -2590,28 +2590,25 @@ public class NodeTest {
             // wait node elect self as leader
             Thread.sleep(2000);
 
-            CountDownLatch latch = new CountDownLatch(1000);
-            for (int i = 0; i < 1000; i++) {
-                final ByteBuffer data = ByteBuffer.wrap(("hello" + i).getBytes());
-                final Task task = new Task(data, new ExpectClosure(0, null, latch));
-                node.apply(task);
-                if (i % 10 == 0) {
-                    try {
-                        node.snapshotSync(null);
-                        fail();
-                    } catch (IllegalStateException e) {
-
-                    }
-                }
-            }
-            waitLatch(latch);
-
+            // snapshotSync answers EBUSY until the previous snapshot is marked done, which happens on another thread,
+            // so on a slow or busy machine every later request in one batch of logs can get EBUSY. Submit the logs in
+            // two batches and let the first batch's snapshots finish before the second: the first request of each
+            // batch must then succeed.
+            applyLogsAndTriggerSnapshots(node, 0, 500);
             running.await();
+            assertEquals(500, logs.size());
+            final int firstBatchSnapshots = snapshotsExpected.size();
+            assertTrue("no successful sync snapshot in the first batch", firstBatchSnapshots >= 1);
 
+            applyLogsAndTriggerSnapshots(node, 500, 500);
+            running.await();
             assertEquals(1000, logs.size());
-            // snapshotSync answers EBUSY until the previous snapshot is marked done, which happens on another thread;
-            // on a slow or busy machine every later request in the same batch can get EBUSY, so only one may succeed
-            assertFalse("successful sync snapshots: " + snapshotsExpected.size(), snapshotsExpected.isEmpty());
+            assertTrue("no successful sync snapshot in the second batch",
+                snapshotsExpected.size() > firstBatchSnapshots);
+            for (int i = 1; i < snapshotsExpected.size(); i++) {
+                assertTrue("snapshot indices do not increase: " + snapshotsExpected, snapshotsExpected.get(i)
+                    .compareTo(snapshotsExpected.get(i - 1)) > 0);
+            }
             //The metadata should be the same.
             assertEquals(snapshotsExpected, snapshots);
         } finally {
@@ -2621,6 +2618,25 @@ public class NodeTest {
             node.join();
             waitLatch(latch);
         }
+    }
+
+    private void applyLogsAndTriggerSnapshots(final Node node, final int from, final int count)
+                                                                                               throws InterruptedException {
+        final CountDownLatch latch = new CountDownLatch(count);
+        for (int i = from; i < from + count; i++) {
+            final ByteBuffer data = ByteBuffer.wrap(("hello" + i).getBytes());
+            final Task task = new Task(data, new ExpectClosure(0, null, latch));
+            node.apply(task);
+            if (i % 10 == 0) {
+                try {
+                    node.snapshotSync(null);
+                    fail();
+                } catch (IllegalStateException e) {
+
+                }
+            }
+        }
+        waitLatch(latch);
     }
 
     @Test
