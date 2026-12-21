@@ -68,7 +68,7 @@ public class MemoryKVStoreSnapshotFile extends AbstractKVStoreSnapshotFile {
         if (!RegionHelper.isSameRange(region, snapshotRegion)) {
             throw new StorageException("Invalid snapshot region: " + snapshotRegion + ", current region is: " + region);
         }
-        this.kvStore.doSnapshotLoad(this, snapshotPath);
+        this.kvStore.doSnapshotLoad(this, snapshotPath, region);
     }
 
     <T> void writeToFile(final String rootPath, final String fileName, final Persistence<T> persist) throws Exception {
