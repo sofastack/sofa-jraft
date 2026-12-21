@@ -140,8 +140,14 @@ public class NodeTest {
 
     @BeforeClass
     public static void setupNodeTest() {
-        StorageOptionsFactory.registerRocksDBTableFormatConfig(GROUP_ID, RocksDBLogStorage.class, StorageOptionsFactory
-            .getDefaultRocksDBTableConfig().setBlockCacheSize(256 * SizeUnit.MB));
+        try {
+            StorageOptionsFactory.registerRocksDBTableFormatConfig(GROUP_ID, RocksDBLogStorage.class,
+                StorageOptionsFactory.getDefaultRocksDBTableConfig().setBlockCacheSize(256 * SizeUnit.MB));
+        } catch (final IllegalStateException e) {
+            // StorageOptionsFactory keeps registrations for the life of the JVM and has no way to remove one. When
+            // NodeTest runs again in the same JVM (an IDE rerun, surefire rerunFailingTestsCount), the config from
+            // the earlier run is still registered; keep it instead of failing every test in the class.
+        }
         dumpThread = new DumpThread();
         dumpThread.setName("NodeTest-DumpThread");
         dumpThread.setDaemon(true);

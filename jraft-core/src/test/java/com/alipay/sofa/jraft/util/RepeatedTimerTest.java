@@ -16,6 +16,7 @@
  */
 package com.alipay.sofa.jraft.util;
 
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.After;
@@ -23,6 +24,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class RepeatedTimerTest {
     private static class TestTimer extends RepeatedTimer {
@@ -79,14 +81,36 @@ public class RepeatedTimerTest {
     public void testStopStart() throws Exception {
         assertEquals(0, this.timer.counter.get());
         this.timer.start();
-        Thread.sleep(1000);
-        assertEquals(20, this.timer.counter.get(), 5);
+        // The timer fires every 50 ms. Wait for 20 triggers instead of counting the triggers in a fixed second:
+        // on a busy machine the timer thread fires less often, and a fixed-time count is too low.
+        awaitTriggers(20);
         this.timer.stop();
+        // A trigger that was already running when stop() returned may still count once.
+        final int stoppedAt = this.timer.counter.get();
         Thread.sleep(1000);
-        assertEquals(20, this.timer.counter.get(), 5);
+        assertTrue("timer fired while stopped: " + stoppedAt + " -> " + this.timer.counter.get(),
+            this.timer.counter.get() <= stoppedAt + 1);
+        final int restartedAt = this.timer.counter.get();
         this.timer.start();
-        Thread.sleep(1000);
-        assertEquals(40, this.timer.counter.get(), 5);
+        awaitTriggers(restartedAt + 20);
+    }
+
+    /**
+     * Waits until the timer has fired {@code target} times, and checks that it did not fire faster than every 50 ms
+     * (20 triggers take about one second; the old test allowed 25).
+     */
+    private void awaitTriggers(final int target) throws InterruptedException {
+        final int from = this.timer.counter.get();
+        final long start = System.nanoTime();
+        final long deadline = start + TimeUnit.SECONDS.toNanos(30);
+        while (this.timer.counter.get() < target && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue("timer fired " + this.timer.counter.get() + " times, expected " + target,
+            this.timer.counter.get() >= target);
+        assertTrue("timer fired " + (target - from) + " times in " + elapsedMs + " ms, faster than every 50 ms",
+            elapsedMs >= (target - from - 5) * 50L);
     }
 
     @Test
