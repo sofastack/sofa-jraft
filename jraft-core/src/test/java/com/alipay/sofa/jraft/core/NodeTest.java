@@ -140,8 +140,14 @@ public class NodeTest {
 
     @BeforeClass
     public static void setupNodeTest() {
-        StorageOptionsFactory.registerRocksDBTableFormatConfig(GROUP_ID, RocksDBLogStorage.class, StorageOptionsFactory
-            .getDefaultRocksDBTableConfig().setBlockCacheSize(256 * SizeUnit.MB));
+        try {
+            StorageOptionsFactory.registerRocksDBTableFormatConfig(GROUP_ID, RocksDBLogStorage.class,
+                StorageOptionsFactory.getDefaultRocksDBTableConfig().setBlockCacheSize(256 * SizeUnit.MB));
+        } catch (final IllegalStateException e) {
+            // StorageOptionsFactory keeps registrations for the life of the JVM and has no way to remove one. When
+            // NodeTest runs again in the same JVM (an IDE rerun, surefire rerunFailingTestsCount), the config from
+            // the earlier run is still registered; keep it instead of failing every test in the class.
+        }
         dumpThread = new DumpThread();
         dumpThread.setName("NodeTest-DumpThread");
         dumpThread.setDaemon(true);
@@ -2580,11 +2586,44 @@ public class NodeTest {
         nodeOptions.setInitialConf(new Configuration(Collections.singletonList(new PeerId(addr, 0))));
 
         assertTrue(node.init(nodeOptions));
-        // wait node elect self as leader
-        Thread.sleep(2000);
+        try {
+            // wait node elect self as leader
+            Thread.sleep(2000);
 
-        CountDownLatch latch = new CountDownLatch(1000);
-        for (int i = 0; i < 1000; i++) {
+            // snapshotSync answers EBUSY until the previous snapshot is marked done, which happens on another thread,
+            // so on a slow or busy machine every later request in one batch of logs can get EBUSY. Submit the logs in
+            // two batches and let the first batch's snapshots finish before the second: the first request of each
+            // batch must then succeed.
+            applyLogsAndTriggerSnapshots(node, 0, 500);
+            running.await();
+            assertEquals(500, logs.size());
+            final int firstBatchSnapshots = snapshotsExpected.size();
+            assertTrue("no successful sync snapshot in the first batch", firstBatchSnapshots >= 1);
+
+            applyLogsAndTriggerSnapshots(node, 500, 500);
+            running.await();
+            assertEquals(1000, logs.size());
+            assertTrue("no successful sync snapshot in the second batch",
+                snapshotsExpected.size() > firstBatchSnapshots);
+            for (int i = 1; i < snapshotsExpected.size(); i++) {
+                assertTrue("snapshot indices do not increase: " + snapshotsExpected, snapshotsExpected.get(i)
+                    .compareTo(snapshotsExpected.get(i - 1)) > 0);
+            }
+            //The metadata should be the same.
+            assertEquals(snapshotsExpected, snapshots);
+        } finally {
+            // always shut the node down: a node left running makes setup() of every later test in this class fail
+            final CountDownLatch latch = new CountDownLatch(1);
+            node.shutdown(new ExpectClosure(latch));
+            node.join();
+            waitLatch(latch);
+        }
+    }
+
+    private void applyLogsAndTriggerSnapshots(final Node node, final int from, final int count)
+                                                                                               throws InterruptedException {
+        final CountDownLatch latch = new CountDownLatch(count);
+        for (int i = from; i < from + count; i++) {
             final ByteBuffer data = ByteBuffer.wrap(("hello" + i).getBytes());
             final Task task = new Task(data, new ExpectClosure(0, null, latch));
             node.apply(task);
@@ -2597,18 +2636,6 @@ public class NodeTest {
                 }
             }
         }
-        waitLatch(latch);
-
-        running.await();
-
-        assertEquals(1000, logs.size());
-        assertTrue(snapshotsExpected.size() > 1);
-        //The metadata should be the same.
-        assertEquals(snapshotsExpected, snapshots);
-
-        latch = new CountDownLatch(1);
-        node.shutdown(new ExpectClosure(latch));
-        node.join();
         waitLatch(latch);
     }
 

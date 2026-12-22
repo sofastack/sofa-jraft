@@ -16,6 +16,8 @@
  */
 package com.alipay.sofa.jraft.util;
 
+import java.util.concurrent.FutureTask;
+
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -50,12 +52,21 @@ public class ByteBufferCollectorTest {
     }
 
     @Test
-    public void testMultipleRecycleAtDifferentThread() throws InterruptedException {
-        final ByteBufferCollector object = ByteBufferCollector.allocateByRecyclers();
-        final Thread thread1 = new Thread(object::recycle);
-        thread1.start();
-        thread1.join();
-        assertSame(object, ByteBufferCollector.allocateByRecyclers());
+    public void testMultipleRecycleAtDifferentThread() throws Exception {
+        // The recycler keeps one object stack per thread. Use a fresh owner thread so that the stack starts empty;
+        // the stack of the test runner thread keeps state from earlier tests and runs, and then the object recycled
+        // by the other thread is not always the next one handed out
+        final FutureTask<Void> task = new FutureTask<>(() -> {
+            final ByteBufferCollector object = ByteBufferCollector.allocateByRecyclers();
+            final Thread thread1 = new Thread(object::recycle);
+            thread1.start();
+            thread1.join();
+            assertSame(object, ByteBufferCollector.allocateByRecyclers());
+            return null;
+        });
+        final Thread owner = new Thread(task);
+        owner.start();
+        task.get();
     }
 
     @Test
