@@ -51,6 +51,7 @@ import static com.alipay.sofa.jraft.rhea.storage.MemoryKVStoreSnapshotFile.TailI
 
 /**
  * @author jiachun.fjc
+ * @author Perfloop
  */
 public class MemoryRawKVStore extends BatchRawKVStore<MemoryDBOptions> {
 
@@ -758,15 +759,7 @@ public class MemoryRawKVStore extends BatchRawKVStore<MemoryDBOptions> {
             final int size = this.opts.getKeysPerSegment();
             final List<Pair<byte[], byte[]>> segment = Lists.newArrayListWithCapacity(size);
             int index = 0;
-            final byte[] realStartKey = BytesUtil.nullToEmpty(region.getStartKey());
-            final byte[] endKey = region.getEndKey();
-            final NavigableMap<byte[], byte[]> subMap;
-            if (endKey == null) {
-                subMap = this.defaultDB.tailMap(realStartKey);
-            } else {
-                subMap = this.defaultDB.subMap(realStartKey, endKey);
-            }
-            for (final Map.Entry<byte[], byte[]> entry : subMap.entrySet()) {
+            for (final Map.Entry<byte[], byte[]> entry : defaultRange(region).entrySet()) {
                 segment.add(Pair.of(entry.getKey(), entry.getValue()));
                 if (segment.size() >= size) {
                     snapshotFile.writeToFile(tempPath, SEGMENT + index++, new Segment(segment));
@@ -787,17 +780,14 @@ public class MemoryRawKVStore extends BatchRawKVStore<MemoryDBOptions> {
         }
     }
 
-    void doSnapshotLoad(final MemoryKVStoreSnapshotFile snapshotFile, final String snapshotPath) throws Exception {
+    void doSnapshotLoad(final MemoryKVStoreSnapshotFile snapshotFile, final String snapshotPath, final Region region)
+                                                                                                                     throws Exception {
         final Timer.Context timeCtx = getTimeContext("SNAPSHOT_LOAD");
         try {
             final SequenceDB sequenceDB = snapshotFile.readFromFile(snapshotPath, SEQUENCE_DB, SequenceDB.class);
             final FencingKeyDB fencingKeyDB = snapshotFile.readFromFile(snapshotPath, FENCING_KEY_DB,
                 FencingKeyDB.class);
             final LockerDB lockerDB = snapshotFile.readFromFile(snapshotPath, LOCKER_DB, LockerDB.class);
-
-            this.sequenceDB.putAll(sequenceDB.data());
-            this.fencingKeyDB.putAll(fencingKeyDB.data());
-            this.lockerDB.putAll(lockerDB.data());
 
             final TailIndex tailIndex = snapshotFile.readFromFile(snapshotPath, TAIL_INDEX, TailIndex.class);
             final int tail = tailIndex.data();
@@ -806,6 +796,15 @@ public class MemoryRawKVStore extends BatchRawKVStore<MemoryDBOptions> {
                 final Segment segment = snapshotFile.readFromFile(snapshotPath, SEGMENT + i, Segment.class);
                 segments.add(segment);
             }
+
+            // Only replace the region after reading all the segments successfully.
+            defaultRange(region).clear();
+            clearRange(this.sequenceDB, region);
+            clearRange(this.fencingKeyDB, region);
+            clearRange(this.lockerDB, region);
+            this.sequenceDB.putAll(sequenceDB.data());
+            this.fencingKeyDB.putAll(fencingKeyDB.data());
+            this.lockerDB.putAll(lockerDB.data());
             for (final Segment segment : segments) {
                 for (final Pair<byte[], byte[]> p : segment.data()) {
                     this.defaultDB.put(p.getKey(), p.getValue());
@@ -813,6 +812,23 @@ public class MemoryRawKVStore extends BatchRawKVStore<MemoryDBOptions> {
             }
         } finally {
             timeCtx.stop();
+        }
+    }
+
+    private NavigableMap<byte[], byte[]> defaultRange(final Region region) {
+        if (RegionHelper.isSingleGroup(region)) {
+            return this.defaultDB;
+        }
+        final byte[] startKey = BytesUtil.nullToEmpty(region.getStartKey());
+        final byte[] endKey = region.getEndKey();
+        return endKey == null ? this.defaultDB.tailMap(startKey) : this.defaultDB.subMap(startKey, endKey);
+    }
+
+    private static void clearRange(final Map<ByteArray, ?> db, final Region region) {
+        if (RegionHelper.isSingleGroup(region)) {
+            db.clear();
+        } else {
+            db.keySet().removeIf(key -> RegionHelper.isKeyInRegion(key.getBytes(), region));
         }
     }
 
