@@ -19,8 +19,10 @@ package com.alipay.sofa.jraft.util;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -45,21 +47,25 @@ public class ThreadIdTest implements ThreadId.OnError {
     @Test
     public void testLockUnlock() throws Exception {
         assertSame(this, this.id.lock());
-        AtomicLong cost = new AtomicLong(0);
+        AtomicLong acquiredAt = new AtomicLong(0);
         CountDownLatch latch = new CountDownLatch(1);
         new Thread() {
             @Override
             public void run() {
-                long start = System.currentTimeMillis();
                 ThreadIdTest.this.id.lock();
-                cost.set(System.currentTimeMillis() - start);
+                acquiredAt.set(System.nanoTime());
                 latch.countDown();
             }
         }.start();
         Thread.sleep(1000);
+        assertEquals(1, latch.getCount());
+        // the other thread gets the lock only after it is released; comparing against a fixed 1000 +/- 20 ms
+        // fails when thread start or wake-up is delayed on a loaded machine
+        final long unlockedAt = System.nanoTime();
         this.id.unlock();
-        latch.await();
-        assertEquals(1000, cost.get(), 20);
+        // unlock must wake the waiting thread promptly
+        assertTrue(latch.await(1, TimeUnit.SECONDS));
+        assertTrue(acquiredAt.get() >= unlockedAt);
     }
 
     @Test
