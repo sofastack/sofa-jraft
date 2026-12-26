@@ -54,7 +54,9 @@ class DefaultDistributedLock extends DistributedLock<byte[]> {
         final byte[] internalKey = getInternalKey();
         final Acquirer acquirer = getAcquirer();
         try {
-            final Owner owner = this.rheaKVStore.releaseLockWith(internalKey, acquirer).get();
+            // wait as long as the store's other blocking calls do (futureTimeoutMillis), not forever
+            final Owner owner = FutureHelper.get(this.rheaKVStore.releaseLockWith(internalKey, acquirer),
+                this.rheaKVStore.getFutureTimeoutMillis());
             updateOwner(owner);
             if (!owner.isSameAcquirer(acquirer)) {
                 final String message = String.format(
@@ -84,7 +86,8 @@ class DefaultDistributedLock extends DistributedLock<byte[]> {
         // reply; otherwise the first renewal can arrive after the lease has expired.
         final long requestMillis = System.currentTimeMillis();
         final CompletableFuture<Owner> future = this.rheaKVStore.tryLockWith(internalKey, false, acquirer);
-        final Owner owner = FutureHelper.get(future);
+        // wait as long as the store's other blocking calls do (futureTimeoutMillis), not the 10 s default
+        final Owner owner = FutureHelper.get(future, this.rheaKVStore.getFutureTimeoutMillis());
         if (!owner.isSuccess()) {
             updateOwner(owner);
             return owner;
