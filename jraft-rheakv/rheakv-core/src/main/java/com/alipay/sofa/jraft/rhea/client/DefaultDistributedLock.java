@@ -54,7 +54,9 @@ class DefaultDistributedLock extends DistributedLock<byte[]> {
         final byte[] internalKey = getInternalKey();
         final Acquirer acquirer = getAcquirer();
         try {
-            final Owner owner = this.rheaKVStore.releaseLockWith(internalKey, acquirer).get();
+            // wait as long as the store's other blocking calls do (futureTimeoutMillis), not forever
+            final Owner owner = FutureHelper.get(this.rheaKVStore.releaseLockWith(internalKey, acquirer),
+                this.rheaKVStore.getFutureTimeoutMillis());
             updateOwner(owner);
             if (!owner.isSameAcquirer(acquirer)) {
                 final String message = String.format(
@@ -79,8 +81,13 @@ class DefaultDistributedLock extends DistributedLock<byte[]> {
         final byte[] internalKey = getInternalKey();
         final Acquirer acquirer = getAcquirer();
         acquirer.setContext(ctx);
+        // The lease starts when the leader receives the request, which is after this point. The reply can
+        // come much later (e.g. after a slow log commit), so renewals are scheduled from here, not from the
+        // reply; otherwise the first renewal can arrive after the lease has expired.
+        final long requestMillis = System.currentTimeMillis();
         final CompletableFuture<Owner> future = this.rheaKVStore.tryLockWith(internalKey, false, acquirer);
-        final Owner owner = FutureHelper.get(future);
+        // wait as long as the store's other blocking calls do (futureTimeoutMillis), not the 10 s default
+        final Owner owner = FutureHelper.get(future, this.rheaKVStore.getFutureTimeoutMillis());
         if (!owner.isSuccess()) {
             updateOwner(owner);
             return owner;
@@ -98,7 +105,8 @@ class DefaultDistributedLock extends DistributedLock<byte[]> {
             synchronized (this) {
                 if (this.watchdogFuture == null) {
                     final long period = (acquirer.getLeaseMillis() / 3) << 1;
-                    this.watchdogFuture = scheduleKeepingLease(watchdog, internalKey, acquirer, period);
+                    final long initialDelay = Math.max(requestMillis + period - System.currentTimeMillis(), 0);
+                    this.watchdogFuture = scheduleKeepingLease(watchdog, internalKey, acquirer, initialDelay, period);
                 }
             }
         }
@@ -106,7 +114,8 @@ class DefaultDistributedLock extends DistributedLock<byte[]> {
     }
 
     private ScheduledFuture<?> scheduleKeepingLease(final ScheduledExecutorService watchdog, final byte[] key,
-                                                    final Acquirer acquirer, final long period) {
+                                                    final Acquirer acquirer, final long initialDelay,
+                                                    final long period) {
         return watchdog.scheduleAtFixedRate(() -> {
             try {
                 if (this.mayCancelIfRunning) {
@@ -131,7 +140,7 @@ class DefaultDistributedLock extends DistributedLock<byte[]> {
                 LOG.error("Fail to keeping lease with lock: {}, {}.", acquirer, StackTraceUtil.stackTrace(t));
                 tryCancelScheduling();
             }
-        }, period, period, TimeUnit.MILLISECONDS);
+        }, initialDelay, period, TimeUnit.MILLISECONDS);
     }
 
     private void tryCancelScheduling() {

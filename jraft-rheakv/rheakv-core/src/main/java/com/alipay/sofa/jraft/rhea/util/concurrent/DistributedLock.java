@@ -114,17 +114,22 @@ public abstract class DistributedLock<T> {
         int attempts = 1;
         try {
             for (;;) {
+                final long sentNs = System.nanoTime();
                 final Owner owner = internalTryLock(ctx);
                 if (owner.isSuccess()) {
                     return true;
                 }
-                if (System.nanoTime() - startNs >= timeoutNs) {
+                final long remaining = Math.max(0, owner.getRemainingMillis());
+                // The reply describes the lock as it was when the request was sent, and on a slow or busy machine
+                // it can arrive much later. So if the waiting time has passed, give up only if it had already
+                // passed when the request was sent, or if the owner's lease did not end within it either.
+                if (System.nanoTime() - startNs >= timeoutNs
+                    && (sentNs - startNs >= timeoutNs || sentNs - startNs + TimeUnit.MILLISECONDS.toNanos(remaining) > timeoutNs)) {
                     break;
                 }
                 if (attempts < 8) {
                     attempts++;
                 }
-                final long remaining = Math.max(0, owner.getRemainingMillis());
                 // TODO optimize with notify?
                 // avoid liveLock
                 Thread.sleep(Math.min(remaining, 2 << attempts));

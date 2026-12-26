@@ -1551,6 +1551,13 @@ public class DefaultRheaKVStore implements RheaKVStore {
         return getDistributedLock(BytesUtil.writeUtf8(target), lease, unit, watchdog);
     }
 
+    /**
+     * How long a blocking call waits for its result ({@link RheaKVStoreOptions#getFutureTimeoutMillis()}).
+     */
+    long getFutureTimeoutMillis() {
+        return this.futureTimeoutMillis;
+    }
+
     public CompletableFuture<DistributedLock.Owner> tryLockWith(final byte[] key, final boolean keepLease,
                                                                 final DistributedLock.Acquirer acquirer) {
         checkState();

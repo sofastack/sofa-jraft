@@ -17,6 +17,9 @@
 package com.alipay.sofa.jraft.rhea.client.failover.impl;
 
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,6 +30,7 @@ import com.alipay.sofa.jraft.rhea.client.failover.RetryRunner;
 import com.alipay.sofa.jraft.rhea.errors.Errors;
 import com.alipay.sofa.jraft.rhea.errors.ErrorsHelper;
 import com.alipay.sofa.jraft.rhea.storage.BaseKVStoreClosure;
+import com.alipay.sofa.jraft.rhea.util.concurrent.NamedThreadFactory;
 
 /**
  * A helper closure for failover, which is an immutable object.
@@ -38,7 +42,23 @@ import com.alipay.sofa.jraft.rhea.storage.BaseKVStoreClosure;
  */
 public final class FailoverClosureImpl<T> extends BaseKVStoreClosure implements FailoverClosure<T> {
 
-    private static final Logger        LOG = LoggerFactory.getLogger(FailoverClosureImpl.class);
+    private static final Logger LOG                              = LoggerFactory.getLogger(FailoverClosureImpl.class);
+
+    // How long to wait before retrying when the peer is not (or no longer) the leader. While a new leader is
+    // being elected, the other peers may still name the old leader, so retrying at once can use up every
+    // retry before the election finishes.
+    static final long           LEADER_CHANGE_RETRY_DELAY_MILLIS = Long.getLong(
+                                                                     "rhea.failover.leader_change_retry_delay_ms", 200);
+
+    private static final class RetryScheduler {
+        static final ScheduledExecutorService INSTANCE;
+        static {
+            final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(2, new NamedThreadFactory(
+                "rheakv-failover-retry", true));
+            executor.setRemoveOnCancelPolicy(true);
+            INSTANCE = executor;
+        }
+    }
 
     private final CompletableFuture<T> future;
     private final boolean              retryOnInvalidEpoch;
@@ -69,13 +89,33 @@ public final class FailoverClosureImpl<T> extends BaseKVStoreClosure implements 
         if (this.retriesLeft > 0
             && (ErrorsHelper.isInvalidPeer(error) || (this.retryOnInvalidEpoch && ErrorsHelper.isInvalidEpoch(error)))) {
             LOG.warn("[Failover] status: {}, error: {}, [{}] retries left.", status, error, this.retriesLeft);
-            this.retryRunner.run(error);
+            if (isLeaderChange(error) && LEADER_CHANGE_RETRY_DELAY_MILLIS > 0) {
+                RetryScheduler.INSTANCE.schedule(() -> retry(status, error), LEADER_CHANGE_RETRY_DELAY_MILLIS,
+                    TimeUnit.MILLISECONDS);
+            } else {
+                retry(status, error);
+            }
         } else {
             if (this.retriesLeft <= 0) {
                 LOG.error("[InvalidEpoch-Failover] status: {}, error: {}, {} retries left.", status, error,
                     this.retriesLeft);
             }
             failure(error);
+        }
+    }
+
+    private static boolean isLeaderChange(final Errors error) {
+        return error == Errors.NOT_LEADER || error == Errors.LEADER_NOT_AVAILABLE;
+    }
+
+    private void retry(final Status status, final Errors error) {
+        try {
+            this.retryRunner.run(error);
+        } catch (final Throwable t) {
+            // The retry failed before sending a request (for example, no leader was found in time). Nothing
+            // would complete the future after that, so fail it now instead of leaving the caller waiting.
+            LOG.error("[Failover] fail to retry, status: {}, error: {}.", status, error, t);
+            failure(t);
         }
     }
 

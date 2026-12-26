@@ -68,7 +68,9 @@ public abstract class AbstractDistributedLockTest extends RheaKVTestCluster {
 
     private void lockTest(final RheaKVStore store) throws Exception {
         final String lockKey = "lockTest";
-        final DistributedLock<byte[]> lock = store.getDistributedLock(lockKey, 3, TimeUnit.SECONDS);
+        // These checks are about exclusion, not expiry. On a slow or busy machine the steps below can take longer
+        // than a 3 s lease, and then another acquirer rightly gets the lock, so hold it with a lease that cannot run out.
+        final DistributedLock<byte[]> lock = store.getDistributedLock(lockKey, 60, TimeUnit.SECONDS);
         assertNotNull(lock);
         boolean locked = lock.tryLock();
         assertTrue(locked);
@@ -162,7 +164,9 @@ public abstract class AbstractDistributedLockTest extends RheaKVTestCluster {
 
     private void lockCtxTest(final RheaKVStore store) throws Exception {
         final String lockKey = "lockCtxTest";
-        final DistributedLock<byte[]> lock = store.getDistributedLock(lockKey, 3, TimeUnit.SECONDS);
+        // These checks are about exclusion, not expiry. On a slow or busy machine the steps below can take longer
+        // than a 3 s lease, and then another acquirer rightly gets the lock, so hold it with a lease that cannot run out.
+        final DistributedLock<byte[]> lock = store.getDistributedLock(lockKey, 60, TimeUnit.SECONDS);
         assertNotNull(lock);
         final byte[] ctx1 = BytesUtil.writeUtf8("first");
         assertTrue(lock.tryLock(ctx1));

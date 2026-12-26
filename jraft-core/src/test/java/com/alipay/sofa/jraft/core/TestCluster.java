@@ -117,7 +117,7 @@ public class TestCluster {
     }
 
     public TestCluster(final String name, final String dataPath, final List<PeerId> peers, final int electionTimeoutMs) {
-        this(name, dataPath, peers, new LinkedHashSet<>(), 300);
+        this(name, dataPath, peers, new LinkedHashSet<>(), electionTimeoutMs);
     }
 
     public TestCluster(final String name, final String dataPath, final List<PeerId> peers,

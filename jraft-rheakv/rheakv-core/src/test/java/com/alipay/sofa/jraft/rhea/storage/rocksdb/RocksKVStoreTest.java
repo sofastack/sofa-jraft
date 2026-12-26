@@ -1124,6 +1124,36 @@ public class RocksKVStoreTest extends BaseKVStoreTest {
         lock.unlock();
     }
 
+    /**
+     * A lock request can be applied and its reply lost, for example when the leader steps down right after applying
+     * it. The client then sends the same request again, and that request must get the lock it already holds.
+     */
+    @Test
+    public void tryLockWithRetriedFirstRequest() {
+        final byte[] lockKey = makeKey("retried_lock_test");
+        final DistributedLock.Acquirer acquirer = new DistributedLock.Acquirer("retried-acquirer", 3000);
+        acquirer.setLockingTimestamp(System.currentTimeMillis());
+        TestClosure closure = new TestClosure();
+        this.kvStore.tryLockWith(lockKey, lockKey, false, acquirer, closure);
+        assertTrue(((DistributedLock.Owner) closure.getData()).isSuccess());
+
+        // the reply was lost, so the acquirer was not updated; the same request is sent again
+        acquirer.setLockingTimestamp(System.currentTimeMillis());
+        closure = new TestClosure();
+        this.kvStore.tryLockWith(lockKey, lockKey, false, acquirer, closure);
+        final DistributedLock.Owner owner = (DistributedLock.Owner) closure.getData();
+        assertTrue(owner.isSuccess());
+        // the acquirer has seen one acquisition, so one unlock must release the lock
+        assertEquals(1, owner.getAcquires());
+
+        // another acquirer still cannot get the lock
+        final DistributedLock.Acquirer other = new DistributedLock.Acquirer("other-acquirer", 3000);
+        other.setLockingTimestamp(System.currentTimeMillis());
+        closure = new TestClosure();
+        this.kvStore.tryLockWith(lockKey, lockKey, false, other, closure);
+        assertFalse(((DistributedLock.Owner) closure.getData()).isSuccess());
+    }
+
     @SuppressWarnings("unchecked")
     @Test
     public void deleteTest() {
