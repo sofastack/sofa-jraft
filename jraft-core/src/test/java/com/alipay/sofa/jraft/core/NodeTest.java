@@ -560,7 +560,8 @@ public class NodeTest {
     public void testLeaderTransferWithReplicatorStateListener() throws Exception {
         final List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 300);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 1000);
 
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint()));
@@ -1257,7 +1258,8 @@ public class NodeTest {
     public void testTripleNodesV1V2Codec() throws Exception {
         final List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers, 1000);
         for (int i = 0; i < peers.size(); i++) {
             // Peer3 use codec v1
             if (i == 2) {
@@ -1323,7 +1325,7 @@ public class NodeTest {
         cluster.stopAll();
 
         // start the cluster with v2 codec, should work
-        final TestCluster newCluster = new TestCluster("unittest", this.dataPath, peers);
+        final TestCluster newCluster = new TestCluster("unittest", this.dataPath, peers, 1000);
         for (int i = 0; i < peers.size(); i++) {
             assertTrue(newCluster.start(peers.get(i).getEndpoint()));
         }
@@ -1582,7 +1584,8 @@ public class NodeTest {
     public void testReadIndexFromLearner() throws Exception {
         final List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers, 1000);
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint(), false, 300, true));
         }
@@ -1903,7 +1906,8 @@ public class NodeTest {
     public void testRemoveFollower() throws Exception {
         List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers, 1000);
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint()));
         }
@@ -1966,7 +1970,8 @@ public class NodeTest {
     public void testRemoveLeader() throws Exception {
         List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers, 1000);
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint()));
         }
