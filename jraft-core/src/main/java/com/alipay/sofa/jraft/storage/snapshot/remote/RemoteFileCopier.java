@@ -83,7 +83,11 @@ public class RemoteFileCopier {
 
         try {
             this.readId = Long.parseLong(uri);
-            final String[] ipAndPortStrs = ipAndPort.split(":");
+            final String[] ipAndPortStrs = Utils.parsePeerId(ipAndPort);
+            if (ipAndPortStrs.length != 2) {
+                LOG.error("Invalid endpoint {}.", ipAndPort);
+                return false;
+            }
             this.endpoint = new Endpoint(ipAndPortStrs[0], Integer.parseInt(ipAndPortStrs[1]));
         } catch (final Exception e) {
             LOG.error("Fail to parse readerId or endpoint.", e);
