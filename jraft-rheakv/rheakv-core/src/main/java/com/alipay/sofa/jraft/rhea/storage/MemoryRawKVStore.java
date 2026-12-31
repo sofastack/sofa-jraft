@@ -23,6 +23,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -477,6 +478,30 @@ public class MemoryRawKVStore extends BatchRawKVStore<MemoryDBOptions> {
                 }
 
                 // the previous owner is not out of lease (remainingMillis >= 0)
+                if (!keepLease && acquirer.getFencingToken() == 0
+                    && Objects.equals(prevOwner.getId(), acquirer.getId())) {
+                    // This acquirer already owns the lock but does not know it: its first request was applied,
+                    // and the reply was lost (e.g. the leader stepped down after applying it, so the client sent
+                    // the request again). Grant it the same lock again instead of reporting another owner, and do
+                    // not count a second acquisition, since the acquirer saw none.
+                    owner = builder //
+                        // still previous owner id
+                        .id(prevOwner.getId())
+                        // the lease is also kept
+                        .deadlineMillis(now + timeoutMillis)
+                        // from the acquirer's point of view this is its first acquisition
+                        .remainingMillis(DistributedLock.OwnerBuilder.FIRST_TIME_SUCCESS)
+                        // keep fencing token
+                        .fencingToken(prevOwner.getFencingToken())
+                        // keep acquires
+                        .acquires(prevOwner.getAcquires())
+                        // set acquirer ctx
+                        .context(acquirer.getContext())
+                        // set successful
+                        .success(true).build();
+                    this.lockerDB.put(wrappedKey, owner);
+                    break;
+                }
                 final boolean isReentrant = prevOwner.isSameAcquirer(acquirer);
                 if (isReentrant) {
                     // is the same old friend come back (reentrant lock)

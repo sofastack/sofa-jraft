@@ -57,7 +57,15 @@ public final class BoolFailoverFuture extends CompletableFuture<Boolean> impleme
         if (this.retriesLeft > 0 && ApiExceptionHelper.isInvalidEpoch(ex)) {
             LOG.warn("[InvalidEpoch-Failover] cause: {}, [{}] retries left.", StackTraceUtil.stackTrace(ex),
                     this.retriesLeft);
-            final FutureGroup<Boolean> futureGroup = this.retryCallable.run(ex);
+            final FutureGroup<Boolean> futureGroup;
+            try {
+                futureGroup = this.retryCallable.run(ex);
+            } catch (final Throwable t) {
+                // The retry failed before sending any request (for example, no leader was found in time);
+                // fail this future instead of leaving the caller waiting forever.
+                LOG.error("[InvalidEpoch-Failover] fail to retry, cause: {}.", StackTraceUtil.stackTrace(t));
+                return super.completeExceptionally(t);
+            }
             CompletableFuture.allOf(futureGroup.toArray()).whenComplete((ignored, throwable) -> {
                 if (throwable == null) {
                     for (final CompletableFuture<Boolean> partOf : futureGroup.futures()) {

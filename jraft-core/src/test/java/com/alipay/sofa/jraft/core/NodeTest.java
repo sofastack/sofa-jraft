@@ -560,7 +560,8 @@ public class NodeTest {
     public void testLeaderTransferWithReplicatorStateListener() throws Exception {
         final List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 300);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 1000);
 
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint()));
@@ -815,6 +816,12 @@ public class NodeTest {
 
         Node leader = cluster.getLeader();
 
+        // the leader counts a peer or learner as alive only after its replicator has reached it
+        final long deadline = System.currentTimeMillis() + 10_000;
+        while ((leader.listAlivePeers().size() < 3 || leader.listAliveLearners().size() < 3)
+               && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10);
+        }
         assertEquals(3, leader.listAlivePeers().size());
         assertEquals(3, leader.listAliveLearners().size());
 
@@ -1251,7 +1258,8 @@ public class NodeTest {
     public void testTripleNodesV1V2Codec() throws Exception {
         final List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers, 1000);
         for (int i = 0; i < peers.size(); i++) {
             // Peer3 use codec v1
             if (i == 2) {
@@ -1317,7 +1325,7 @@ public class NodeTest {
         cluster.stopAll();
 
         // start the cluster with v2 codec, should work
-        final TestCluster newCluster = new TestCluster("unittest", this.dataPath, peers);
+        final TestCluster newCluster = new TestCluster("unittest", this.dataPath, peers, 1000);
         for (int i = 0; i < peers.size(); i++) {
             assertTrue(newCluster.start(peers.get(i).getEndpoint()));
         }
@@ -1576,7 +1584,8 @@ public class NodeTest {
     public void testReadIndexFromLearner() throws Exception {
         final List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers, 1000);
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint(), false, 300, true));
         }
@@ -1897,7 +1906,8 @@ public class NodeTest {
     public void testRemoveFollower() throws Exception {
         List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers, 1000);
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint()));
         }
@@ -1960,7 +1970,8 @@ public class NodeTest {
     public void testRemoveLeader() throws Exception {
         List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unittest", this.dataPath, peers, 1000);
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint()));
         }
@@ -2026,7 +2037,8 @@ public class NodeTest {
     public void testPreVote() throws Exception {
         List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 1000);
 
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint()));
@@ -2056,7 +2068,8 @@ public class NodeTest {
 
         this.sendTestTaskAndWait(leader, 10, RaftError.SUCCESS);
 
-        Thread.sleep(2000);
+        // the removed follower must time out and try an election in this window (election timeout 1-2 s)
+        Thread.sleep(3000);
 
         // add follower
         LOG.info("Add follower {}", followerAddr);
@@ -2215,8 +2228,32 @@ public class NodeTest {
         this.triggerLeaderSnapshot(cluster, leader, 1);
     }
 
+    private static Node waitForNewLeader(final TestCluster cluster, final Node oldLeader, final long timeoutMs)
+                                                                                                               throws InterruptedException {
+        final long deadline = System.currentTimeMillis() + timeoutMs;
+        Node leader = cluster.getLeader();
+        while ((leader == null || leader == oldLeader) && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10);
+            leader = cluster.getLeader();
+        }
+        return leader;
+    }
+
+    /**
+     * A task's closure runs before the state machine's last applied index is updated, so wait until the node
+     * has applied everything it committed.
+     */
+    private static void waitUntilApplied(final Node node) throws InterruptedException {
+        final long deadline = System.currentTimeMillis() + 10_000;
+        while (node.getLastAppliedLogIndex() < node.getLastCommittedIndex() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10);
+        }
+    }
+
     private void triggerLeaderSnapshot(final TestCluster cluster, final Node leader, final int times)
                                                                                                      throws InterruptedException {
+        // a snapshot requested while the applied index still equals the last snapshot index does nothing
+        waitUntilApplied(leader);
         // trigger leader snapshot
         // first snapshot will be triggered randomly
         int snapshotTimes = cluster.getLeaderFsm().getSaveSnapshotTimes();
@@ -2643,7 +2680,8 @@ public class NodeTest {
     public void testLeaderShouldNotChange() throws Exception {
         final List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 1000);
 
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint()));
@@ -2698,7 +2736,8 @@ public class NodeTest {
         Thread.sleep(5000);
         // restart follower
         assertTrue(cluster.start(followerAddr));
-        assertTrue(cluster.ensureSame(30));
+        // ensureSame polls every 10 ms; give the restarted node up to 10 s to catch up
+        assertTrue(cluster.ensureSame(1000));
         assertEquals(3, cluster.getFsms().size());
         for (final MockStateMachine fsm : cluster.getFsms()) {
             assertEquals(30, fsm.getLogs().size());
@@ -2742,7 +2781,9 @@ public class NodeTest {
     public void testLeaderTransferBeforeLogIsCompleted() throws Exception {
         final List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 300);
+        // the transfer times out after one election timeout, and the target has to restart and catch up before
+        // that, which can take more than 300 ms on a loaded machine
+        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 2000);
 
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint(), false, 1));
@@ -2773,7 +2814,8 @@ public class NodeTest {
         cluster.waitLeader();
         leader = cluster.getLeader();
         Assert.assertEquals(targetPeer, leader.getNodeId().getPeerId());
-        assertTrue(cluster.ensureSame(5));
+        // ensureSame polls every 10 ms; give the restarted node up to 10 s to catch up
+        assertTrue(cluster.ensureSame(1000));
 
         cluster.stopAll();
     }
@@ -2823,7 +2865,8 @@ public class NodeTest {
         leader.apply(task);
         waitLatch(latch);
 
-        assertTrue(cluster.ensureSame(5));
+        // ensureSame polls every 10 ms; give the restarted node up to 10 s to catch up
+        assertTrue(cluster.ensureSame(1000));
         cluster.stopAll();
     }
 
@@ -2897,7 +2940,9 @@ public class NodeTest {
     public void testShuttingDownLeaderTriggerTimeoutNow() throws Exception {
         final List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 300);
+        // Without TimeoutNow, a follower would start an election only after its election timeout (at least
+        // 2.7 s here: 3 s minus one heartbeat interval), so a new leader within 2 s shows that TimeoutNow worked.
+        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 3000);
 
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint()));
@@ -2913,9 +2958,8 @@ public class NodeTest {
         leader.shutdown();
         leader.join();
 
-        Thread.sleep(100);
-        leader = cluster.getLeader();
-        cluster.waitLeader();
+        // the election triggered by TimeoutNow can take more than 100 ms on a loaded machine
+        leader = waitForNewLeader(cluster, oldLeader, 2000);
         assertNotNull(leader);
         assertNotSame(leader, oldLeader);
 
@@ -2926,7 +2970,9 @@ public class NodeTest {
     public void testRemovingLeaderTriggerTimeoutNow() throws Exception {
         final List<PeerId> peers = TestUtils.generatePeers(3);
 
-        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 300);
+        // Without TimeoutNow, a follower would start an election only after its election timeout (at least
+        // 2.7 s here: 3 s minus one heartbeat interval), so a new leader within 2 s shows that TimeoutNow worked.
+        final TestCluster cluster = new TestCluster("unitest", this.dataPath, peers, 3000);
 
         for (final PeerId peer : peers) {
             assertTrue(cluster.start(peer.getEndpoint()));
@@ -2942,8 +2988,8 @@ public class NodeTest {
         oldLeader.removePeer(oldLeader.getNodeId().getPeerId(), new ExpectClosure(latch));
         waitLatch(latch);
 
-        Thread.sleep(100);
-        leader = cluster.getLeader();
+        // the election triggered by TimeoutNow can take more than 100 ms on a loaded machine
+        leader = waitForNewLeader(cluster, oldLeader, 2000);
         assertNotNull(leader);
         assertNotSame(leader, oldLeader);
 
@@ -3136,6 +3182,7 @@ public class NodeTest {
         final Node leader = cluster.getLeader();
         assertNotNull(leader);
         this.sendTestTaskAndWait(leader);
+        waitUntilApplied(leader);
 
         // index == 1 is a CONFIGURATION log, so real_index will be 2 when returned.
         UserLog userLog = leader.readCommittedUserLog(1);
@@ -3181,6 +3228,7 @@ public class NodeTest {
         waitLatch(latch);
 
         this.sendTestTaskAndWait(leader, 10, RaftError.SUCCESS);
+        waitUntilApplied(leader);
 
         // trigger leader snapshot for the second time, after this the log of index 1~11 will be deleted.
         LOG.info("Trigger leader snapshot");
@@ -3301,7 +3349,9 @@ public class NodeTest {
     @Test
     public void testChangePeers() throws Exception {
         final PeerId peer0 = new PeerId(TestUtils.getMyIp(), TestUtils.INIT_PORT);
-        final TestCluster cluster = new TestCluster("testChangePeers", this.dataPath, Collections.singletonList(peer0));
+        // the new peer must catch up within one election timeout; 300 ms is too short under load
+        final TestCluster cluster = new TestCluster("testChangePeers", this.dataPath, Collections.singletonList(peer0),
+            1000);
         assertTrue(cluster.start(peer0.getEndpoint()));
 
         cluster.waitLeader();

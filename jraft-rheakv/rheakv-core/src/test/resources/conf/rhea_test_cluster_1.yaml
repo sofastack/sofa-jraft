@@ -20,5 +20,9 @@ storeEngineOptions:
   leastKeysOnSplit: 10
 
 initialServerList: 127.0.0.1:18181,127.0.0.1:18182,127.0.0.1:18183/learner
-failoverRetries: 10
+# a leader change can take several seconds on a slow or busy machine (as in ChaosTestCluster)
+failoverRetries: 30
 futureTimeoutMillis: 30000
+# a single request can take more than the 5 s default on a slow or busy machine
+rpcOptions:
+  rpcTimeoutMillis: 15000

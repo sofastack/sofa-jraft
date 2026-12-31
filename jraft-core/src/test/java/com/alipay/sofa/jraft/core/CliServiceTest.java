@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.IntSupplier;
 
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
@@ -85,7 +86,8 @@ public class CliServiceTest {
             learners.add(new PeerId(TestUtils.getMyIp(), TestUtils.INIT_PORT + LEARNER_PORT_STEP + i));
         }
 
-        this.cluster = new TestCluster(this.groupId, this.dataPath, peers, learners, 300);
+        // under load a 300 ms election timeout lets followers start elections while the test is running
+        this.cluster = new TestCluster(this.groupId, this.dataPath, peers, learners, 1000);
         for (final PeerId peer : peers) {
             this.cluster.start(peer.getEndpoint());
         }
@@ -134,6 +136,27 @@ public class CliServiceTest {
         assertEquals(targetPeer, this.cluster.getLeader().getNodeId().getPeerId());
     }
 
+    /**
+     * Followers, learners and a newly added peer apply logs and take snapshots in the background, after the leader
+     * has committed the logs, so a fixed sleep before checking them is not always long enough on a slow or busy
+     * machine. Wait until the value reaches {@code expected} (at most 10 s), then check that it is exactly
+     * {@code expected}.
+     */
+    private static void assertEqualsEventually(final int expected, final IntSupplier actual)
+                                                                                            throws InterruptedException {
+        final long deadline = System.currentTimeMillis() + 10_000;
+        while (actual.getAsInt() < expected && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10);
+        }
+        assertEquals(expected, actual.getAsInt());
+    }
+
+    /** The current leader; under heavy load the leader can step down, so wait for the next one if there is none. */
+    private Node leader() throws InterruptedException {
+        this.cluster.waitLeader();
+        return this.cluster.getLeader();
+    }
+
     @SuppressWarnings("SameParameterValue")
     private void sendTestTaskAndWait(final Node node, final int code) throws InterruptedException {
         final CountDownLatch latch = new CountDownLatch(10);
@@ -149,14 +172,14 @@ public class CliServiceTest {
     public void testLearnerServices() throws Exception {
         final PeerId learner3 = new PeerId(TestUtils.getMyIp(), TestUtils.INIT_PORT + LEARNER_PORT_STEP + 3);
         assertTrue(this.cluster.startLearner(learner3));
-        sendTestTaskAndWait(this.cluster.getLeader(), 0);
         Thread.sleep(500);
+        sendTestTaskAndWait(leader(), 0);
         for (final MockStateMachine fsm : this.cluster.getFsms()) {
             if (!fsm.getAddress().equals(learner3.getEndpoint())) {
-                assertEquals(10, fsm.getLogs().size());
+                assertEqualsEventually(10, () -> fsm.getLogs().size());
             }
         }
-        assertEquals(0, this.cluster.getFsmByPeer(learner3).getLogs().size());
+        assertEqualsEventually(0, () -> this.cluster.getFsmByPeer(learner3).getLogs().size());
         List<PeerId> oldLearners = new ArrayList<PeerId>(this.conf.getLearners());
         assertEquals(oldLearners, this.cliService.getLearners(this.groupId, this.conf));
         assertEquals(oldLearners, this.cliService.getAliveLearners(this.groupId, this.conf));
@@ -164,12 +187,12 @@ public class CliServiceTest {
         // Add learner3
         this.cliService.addLearners(this.groupId, this.conf, Arrays.asList(learner3));
         Thread.sleep(1000);
-        assertEquals(10, this.cluster.getFsmByPeer(learner3).getLogs().size());
+        assertEqualsEventually(10, () -> this.cluster.getFsmByPeer(learner3).getLogs().size());
 
-        sendTestTaskAndWait(this.cluster.getLeader(), 0);
         Thread.sleep(1000);
+        sendTestTaskAndWait(leader(), 0);
         for (final MockStateMachine fsm : this.cluster.getFsms()) {
-            assertEquals(20, fsm.getLogs().size());
+            assertEqualsEventually(20, () -> fsm.getLogs().size());
 
         }
         List<PeerId> newLearners = new ArrayList<>(oldLearners);
@@ -179,31 +202,31 @@ public class CliServiceTest {
 
         // Remove  3
         this.cliService.removeLearners(this.groupId, this.conf, Arrays.asList(learner3));
-        sendTestTaskAndWait(this.cluster.getLeader(), 0);
         Thread.sleep(1000);
+        sendTestTaskAndWait(leader(), 0);
         for (final MockStateMachine fsm : this.cluster.getFsms()) {
             if (!fsm.getAddress().equals(learner3.getEndpoint())) {
-                assertEquals(30, fsm.getLogs().size());
+                assertEqualsEventually(30, () -> fsm.getLogs().size());
             }
         }
         // Latest 10 logs are not replicated to learner3, because it's removed.
-        assertEquals(20, this.cluster.getFsmByPeer(learner3).getLogs().size());
+        assertEqualsEventually(20, () -> this.cluster.getFsmByPeer(learner3).getLogs().size());
         assertEquals(oldLearners, this.cliService.getLearners(this.groupId, this.conf));
         assertEquals(oldLearners, this.cliService.getAliveLearners(this.groupId, this.conf));
 
         // Set learners into [learner3]
         this.cliService.resetLearners(this.groupId, this.conf, Arrays.asList(learner3));
         Thread.sleep(100);
-        assertEquals(30, this.cluster.getFsmByPeer(learner3).getLogs().size());
+        assertEqualsEventually(30, () -> this.cluster.getFsmByPeer(learner3).getLogs().size());
 
-        sendTestTaskAndWait(this.cluster.getLeader(), 0);
         Thread.sleep(1000);
+        sendTestTaskAndWait(leader(), 0);
         // Latest 10 logs are not replicated to learner1 and learner2, because they were removed by resetting learners set.
         for (final MockStateMachine fsm : this.cluster.getFsms()) {
             if (!oldLearners.contains(new PeerId(fsm.getAddress(), 0))) {
-                assertEquals(40, fsm.getLogs().size());
+                assertEqualsEventually(40, () -> fsm.getLogs().size());
             } else {
-                assertEquals(30, fsm.getLogs().size());
+                assertEqualsEventually(30, () -> fsm.getLogs().size());
             }
         }
         assertEquals(Arrays.asList(learner3), this.cliService.getLearners(this.groupId, this.conf));
@@ -232,31 +255,31 @@ public class CliServiceTest {
     public void testAddPeerRemovePeer() throws Exception {
         final PeerId peer3 = new PeerId(TestUtils.getMyIp(), TestUtils.INIT_PORT + 3);
         assertTrue(this.cluster.start(peer3.getEndpoint()));
-        sendTestTaskAndWait(this.cluster.getLeader(), 0);
+        sendTestTaskAndWait(leader(), 0);
         Thread.sleep(100);
-        assertEquals(0, this.cluster.getFsmByPeer(peer3).getLogs().size());
+        assertEqualsEventually(0, () -> this.cluster.getFsmByPeer(peer3).getLogs().size());
 
         assertTrue(this.cliService.addPeer(this.groupId, this.conf, peer3).isOk());
         Thread.sleep(100);
-        assertEquals(10, this.cluster.getFsmByPeer(peer3).getLogs().size());
-        sendTestTaskAndWait(this.cluster.getLeader(), 0);
+        assertEqualsEventually(10, () -> this.cluster.getFsmByPeer(peer3).getLogs().size());
+        sendTestTaskAndWait(leader(), 0);
         Thread.sleep(100);
         assertEquals(6, this.cluster.getFsms().size());
         for (final MockStateMachine fsm : this.cluster.getFsms()) {
-            assertEquals(20, fsm.getLogs().size());
+            assertEqualsEventually(20, () -> fsm.getLogs().size());
         }
 
         //remove peer3
         assertTrue(this.cliService.removePeer(this.groupId, this.conf, peer3).isOk());
         Thread.sleep(200);
-        sendTestTaskAndWait(this.cluster.getLeader(), 0);
+        sendTestTaskAndWait(leader(), 0);
         Thread.sleep(1000);
         assertEquals(6, this.cluster.getFsms().size());
         for (final MockStateMachine fsm : this.cluster.getFsms()) {
             if (fsm.getAddress().equals(peer3.getEndpoint())) {
-                assertEquals(20, fsm.getLogs().size());
+                assertEqualsEventually(20, () -> fsm.getLogs().size());
             } else {
-                assertEquals(30, fsm.getLogs().size());
+                assertEqualsEventually(30, () -> fsm.getLogs().size());
             }
         }
     }
@@ -282,10 +305,10 @@ public class CliServiceTest {
 
     @Test
     public void testSnapshot() throws Exception {
-        sendTestTaskAndWait(this.cluster.getLeader(), 0);
+        sendTestTaskAndWait(leader(), 0);
         assertEquals(5, this.cluster.getFsms().size());
         for (final MockStateMachine fsm : this.cluster.getFsms()) {
-            assertEquals(0, fsm.getSaveSnapshotTimes());
+            assertEqualsEventually(0, fsm::getSaveSnapshotTimes);
         }
 
         for (final PeerId peer : this.conf) {
@@ -296,7 +319,7 @@ public class CliServiceTest {
         }
         Thread.sleep(1000);
         for (final MockStateMachine fsm : this.cluster.getFsms()) {
-            assertEquals(1, fsm.getSaveSnapshotTimes());
+            assertEqualsEventually(1, fsm::getSaveSnapshotTimes);
         }
     }
 

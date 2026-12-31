@@ -16,6 +16,7 @@
  */
 package com.alipay.sofa.jraft.rhea.chaos;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -23,6 +24,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 import org.junit.After;
 import org.junit.Assert;
@@ -44,6 +47,7 @@ import com.alipay.sofa.jraft.rhea.client.RheaKVStore;
 import com.alipay.sofa.jraft.rhea.storage.StorageType;
 import com.alipay.sofa.jraft.rhea.util.Constants;
 import com.alipay.sofa.jraft.util.BytesUtil;
+import com.alipay.sofa.jraft.util.Endpoint;
 import com.alipay.sofa.jraft.util.ExecutorServiceHelper;
 import com.alipay.sofa.jraft.util.NamedThreadFactory;
 import com.alipay.sofa.jraft.util.Utils;
@@ -58,6 +62,7 @@ public abstract class AbstractChaosTest {
     private static final int    LOOP_2             = 20;
     private static final int    INITIAL_PEER_COUNT = 5;
     private static final int    RETRIES            = 10;
+    private static final int    READ_RETRIES       = 5;
     private static final byte[] VALUE              = BytesUtil.writeUtf8("test");
 
     @Rule
@@ -90,24 +95,39 @@ public abstract class AbstractChaosTest {
                 p1 = cluster.getRandomPeer();
                 cluster.removePeer(p1);
 
-                final RheaKVStore store = cluster.getLeaderStore();
+                // Write through a random store; node2 below is chosen among the other nodes, so it can still be the
+                // leader.
+                final RheaKVStore store = cluster.getRandomStore();
                 // warm up
                 store.bGet("test_key");
 
+                final List<Future<?>> writers = new ArrayList<>();
                 for (int i = 0; i < LOOP_1; i++) {
                     final int index = i;
-                    executor.execute(() -> {
+                    writers.add(executor.submit(() -> {
                         for (int j = 0; j < LOOP_2; j++) {
                             allFutures.add(store.put("test_" + index + "_" + j, VALUE));
                         }
-                    });
+                    }));
                 }
 
-                // In the process of writing data, remove one node (node2)
-                p2 = cluster.getRandomPeer();
+                // In the process of writing data, remove one node (node2). Removing a node shuts down its store, so
+                // it must not be the store the writer threads use, or the remaining puts are never sent.
+                final Endpoint writer = cluster.getSelfEndpoint(store);
+                do {
+                    p2 = cluster.getRandomPeer();
+                } while (p2.getEndpoint().equals(writer));
                 cluster.removePeer(p2);
 
-                // Waiting for the write to be completed
+                // Waiting for the write to be completed. The writer threads may still be adding futures, so let them
+                // finish before taking the list.
+                executor.shutdown();
+                if (!executor.awaitTermination(30, TimeUnit.SECONDS)) {
+                    throw new TimeoutException("writer threads did not finish");
+                }
+                for (final Future<?> w : writers) {
+                    w.get(); // a writer that failed left some keys unwritten
+                }
                 CompletableFuture.allOf(allFutures.toArray(new CompletableFuture[0]))
                         .get(30, TimeUnit.SECONDS);
                 break;
@@ -133,11 +153,32 @@ public abstract class AbstractChaosTest {
         }
     }
 
-    private void chaosGetCheckData(final ChaosTestCluster cluster, final PeerId p2, final PeerId p1) {
+    /**
+     * Reads a key, retrying if the read fails. This test checks that every node returns the written values; a
+     * single request can still fail while the cluster changes membership on a loaded machine (an RPC timeout, a
+     * closed connection, no leader yet), just as the writes above are retried.
+     */
+    private static byte[] read(final Supplier<RheaKVStore> store, final String key) throws Exception {
+        for (int i = 0;; i++) {
+            try {
+                return store.get().bGet(key);
+            } catch (final Exception e) { // bGet rethrows checked exceptions (ExecutionException, TimeoutException)
+                if (i >= READ_RETRIES) {
+                    throw e;
+                }
+                System.err.println("Fail to read " + key + ", try again...");
+                e.printStackTrace();
+                Thread.sleep(500);
+            }
+        }
+    }
+
+    private void chaosGetCheckData(final ChaosTestCluster cluster, final PeerId p2, final PeerId p1)
+                                                                                                   throws Exception {
         // Randomly select a client to verify data consistency
         for (int i = 0; i < LOOP_1; i++) {
             for (int j = 0; j < LOOP_2; j++) {
-                Assert.assertArrayEquals(VALUE, cluster.getRandomStore().bGet("test_" + i + "_" + j));
+                Assert.assertArrayEquals(VALUE, read(cluster::getRandomStore, "test_" + i + "_" + j));
             }
         }
 
@@ -145,7 +186,7 @@ public abstract class AbstractChaosTest {
         cluster.addPeer(p2);
         for (int i = 0; i < LOOP_1; i++) {
             for (int j = 0; j < LOOP_2; j++) {
-                Assert.assertArrayEquals(VALUE, cluster.getByStorePeer(p2).bGet("test_" + i + "_" + j));
+                Assert.assertArrayEquals(VALUE, read(() -> cluster.getByStorePeer(p2), "test_" + i + "_" + j));
             }
         }
 
@@ -153,7 +194,7 @@ public abstract class AbstractChaosTest {
         cluster.addPeer(p1);
         for (int i = 0; i < LOOP_1; i++) {
             for (int j = 0; j < LOOP_2; j++) {
-                Assert.assertArrayEquals(VALUE, cluster.getByStorePeer(p1).bGet("test_" + i + "_" + j));
+                Assert.assertArrayEquals(VALUE, read(() -> cluster.getByStorePeer(p1), "test_" + i + "_" + j));
             }
         }
     }

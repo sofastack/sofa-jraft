@@ -27,6 +27,7 @@ import org.apache.commons.io.FileUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.alipay.sofa.jraft.Node;
 import com.alipay.sofa.jraft.conf.Configuration;
 import com.alipay.sofa.jraft.entity.PeerId;
 import com.alipay.sofa.jraft.rhea.JRaftHelper;
@@ -34,6 +35,7 @@ import com.alipay.sofa.jraft.rhea.StoreEngine;
 import com.alipay.sofa.jraft.rhea.TestUtil;
 import com.alipay.sofa.jraft.rhea.client.DefaultRheaKVStore;
 import com.alipay.sofa.jraft.rhea.client.RheaKVStore;
+import com.alipay.sofa.jraft.rhea.client.pd.AbstractPlacementDriverClient;
 import com.alipay.sofa.jraft.rhea.client.pd.PlacementDriverClient;
 import com.alipay.sofa.jraft.rhea.errors.NotLeaderException;
 import com.alipay.sofa.jraft.rhea.metadata.Peer;
@@ -78,37 +80,43 @@ public class ChaosTestCluster {
         final Configuration conf = new Configuration(this.peerIds);
         final String initialServerList = conf.toString();
         for (final PeerId p : conf.listPeers()) {
-            final PlacementDriverOptions pdOpts = PlacementDriverOptionsConfigured.newConfigured().withFake(true) // use a fake pd
-                .config();
-            final StoreEngineOptions storeOpts = StoreEngineOptionsConfigured.newConfigured() //
-                .withStorageType(this.storageType) //
-                .withRocksDBOptions(RocksDBOptionsConfigured.newConfigured().withDbPath(DB_PATH).config()) //
-                .withRaftDataPath(RAFT_DATA_PATH) //
-                .withServerAddress(p.getEndpoint()) //
-                .withLeastKeysOnSplit(10) //
-                .config();
-            final RheaKVStoreOptions opts = RheaKVStoreOptionsConfigured.newConfigured() //
-                .withClusterName(CLUSTER_NAME) //
-                .withInitialServerList(initialServerList).withOnlyLeaderRead(this.onlyLeaderRead) //
-                .withStoreEngineOptions(storeOpts) //
-                .withPlacementDriverOptions(pdOpts) //
-                .withFailoverRetries(30) //
-                .withFutureTimeoutMillis(TimeUnit.SECONDS.toMillis(60)) //
-                .config();
-            BatchingOptions batchingOptions = opts.getBatchingOptions();
-            if (batchingOptions == null) {
-                batchingOptions = new BatchingOptions();
-            }
-            batchingOptions.setAllowBatching(this.allowBatching);
-            opts.setBatchingOptions(batchingOptions);
-
-            final RheaKVStore store = new DefaultRheaKVStore();
-            if (!store.init(opts)) {
-                throw new IllegalStateException("fail to init store with options: " + opts);
-            }
-            this.stores.add(store);
+            this.stores.add(newStore(p, initialServerList));
         }
         awaitLeader();
+    }
+
+    // every store, including one re-added by addPeer, gets the same options; with the defaults a re-added store
+    // gives up after 2 failover retries and a 5 s future timeout while it is still catching up
+    private RheaKVStore newStore(final PeerId peerId, final String initialServerList) {
+        final PlacementDriverOptions pdOpts = PlacementDriverOptionsConfigured.newConfigured().withFake(true) // use a fake pd
+            .config();
+        final StoreEngineOptions storeOpts = StoreEngineOptionsConfigured.newConfigured() //
+            .withStorageType(this.storageType) //
+            .withRocksDBOptions(RocksDBOptionsConfigured.newConfigured().withDbPath(DB_PATH).config()) //
+            .withRaftDataPath(RAFT_DATA_PATH) //
+            .withServerAddress(peerId.getEndpoint()) //
+            .withLeastKeysOnSplit(10) //
+            .config();
+        final RheaKVStoreOptions opts = RheaKVStoreOptionsConfigured.newConfigured() //
+            .withClusterName(CLUSTER_NAME) //
+            .withInitialServerList(initialServerList).withOnlyLeaderRead(this.onlyLeaderRead) //
+            .withStoreEngineOptions(storeOpts) //
+            .withPlacementDriverOptions(pdOpts) //
+            .withFailoverRetries(30) //
+            .withFutureTimeoutMillis(TimeUnit.SECONDS.toMillis(60)) //
+            .config();
+        BatchingOptions batchingOptions = opts.getBatchingOptions();
+        if (batchingOptions == null) {
+            batchingOptions = new BatchingOptions();
+        }
+        batchingOptions.setAllowBatching(this.allowBatching);
+        opts.setBatchingOptions(batchingOptions);
+
+        final RheaKVStore store = new DefaultRheaKVStore();
+        if (!store.init(opts)) {
+            throw new IllegalStateException("fail to init store with options: " + opts);
+        }
+        return store;
     }
 
     public synchronized void stopAll() {
@@ -185,42 +193,37 @@ public class ChaosTestCluster {
         }
         this.peerIds.add(peerId);
         final Configuration conf = new Configuration(this.peerIds);
-        final String initialServerList = conf.toString();
-        final PlacementDriverOptions pdOpts = PlacementDriverOptionsConfigured.newConfigured().withFake(true) // use a fake pd
-            .config();
-        final StoreEngineOptions storeOpts = StoreEngineOptionsConfigured.newConfigured() //
-            .withStorageType(this.storageType) //
-            .withRocksDBOptions(RocksDBOptionsConfigured.newConfigured().withDbPath(DB_PATH).config()) //
-            .withRaftDataPath(RAFT_DATA_PATH) //
-            .withServerAddress(peerId.getEndpoint()) //
-            .config();
-        final RheaKVStoreOptions opts = RheaKVStoreOptionsConfigured.newConfigured() //
-            .withClusterName("chaos_test") //
-            .withInitialServerList(initialServerList).withStoreEngineOptions(storeOpts) //
-            .withPlacementDriverOptions(pdOpts) //
-            .config();
-        BatchingOptions batchingOptions = opts.getBatchingOptions();
-        if (batchingOptions == null) {
-            batchingOptions = new BatchingOptions();
-        }
-        batchingOptions.setAllowBatching(this.allowBatching);
-        opts.setBatchingOptions(batchingOptions);
+        final RheaKVStore store = newStore(peerId, conf.toString());
 
-        final RheaKVStore store = new DefaultRheaKVStore();
-        if (!store.init(opts)) {
-            throw new IllegalStateException("fail to init store with options: " + opts);
-        }
-
-        final RheaKVStore leader = getLeaderStore();
-        final PlacementDriverClient pdClient = leader.getPlacementDriverClient();
-        if (!pdClient.addReplica(Constants.DEFAULT_REGION_ID, JRaftHelper.toPeer(peerId), true)) {
-            throw new RuntimeException("fail to add peer: " + peerId);
+        // On a loaded machine the new peer may not catch up within one election timeout, and the leader then
+        // rejects the change. Try again, unless an earlier attempt did go through.
+        for (int i = 0;; i++) {
+            final RheaKVStore leader = getLeaderStore();
+            final PlacementDriverClient pdClient = leader.getPlacementDriverClient();
+            if (getLeaderNode(leader).listPeers().contains(peerId)) {
+                ((AbstractPlacementDriverClient) pdClient).refreshRouteConfiguration(Constants.DEFAULT_REGION_ID);
+                break;
+            }
+            if (pdClient.addReplica(Constants.DEFAULT_REGION_ID, JRaftHelper.toPeer(peerId), true)) {
+                break;
+            }
+            if (i >= 4) {
+                throw new RuntimeException("fail to add peer: " + peerId);
+            }
         }
         this.stores.add(store);
         awaitLeader();
     }
 
+    private Node getLeaderNode(final RheaKVStore leader) {
+        final StoreEngine storeEngine = TestUtil.getByName(leader, "storeEngine", StoreEngine.class);
+        return storeEngine.getRegionEngine(Constants.DEFAULT_REGION_ID).getNode();
+    }
+
     public synchronized RheaKVStore getRandomStore() {
+        // after a leader is removed, the other nodes may still name it as leader until a new one is elected, and
+        // the client's failover retries all go to the closed port
+        awaitLeader();
         final ThreadLocalRandom random = ThreadLocalRandom.current();
         return this.stores.get(random.nextInt(this.stores.size()));
     }
