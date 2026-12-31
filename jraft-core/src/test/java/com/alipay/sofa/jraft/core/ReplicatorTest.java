@@ -21,6 +21,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -534,6 +535,77 @@ public class ReplicatorTest {
             Utils.monotonicMs());
         assertNotNull(r.getHeartbeatTimer());
         assertNotSame(timer, r.getHeartbeatTimer());
+    }
+
+    private Replicator heartbeatReplicator(final Scheduler scheduler, final boolean rejectFirst) {
+        // Stop the live timer from setup and keep this test independent of the shared RPC pool.
+        Replicator.stop(this.id);
+        final ReplicatorOptions options = this.opts.copy();
+        options.setTimerManager(scheduler);
+        options.setRaftRpcService(Mockito.mock(RaftClientService.class));
+        final Replicator r = new Replicator(options, this.raftOptions) {
+            private boolean reject = rejectFirst;
+
+            @Override
+            void submitHeartbeat(final Runnable task) {
+                if (this.reject) {
+                    this.reject = false;
+                    throw new RejectedExecutionException();
+                }
+                task.run();
+            }
+        };
+        r.id = new ThreadId(r, r);
+        return r;
+    }
+
+    @Test
+    public void testHeartbeatSubmitRejectedReschedulesTimer() {
+        final Scheduler scheduler = Mockito.mock(Scheduler.class);
+        final ScheduledFuture<?> retry = Mockito.mock(ScheduledFuture.class);
+        Mockito.doReturn(retry).when(scheduler)
+            .schedule(Mockito.any(Runnable.class), Mockito.anyLong(), eq(TimeUnit.MILLISECONDS));
+        final Replicator r = heartbeatReplicator(scheduler, true);
+        final RaftClientService rpc = r.getOpts().getRaftRpcService();
+
+        r.id.setError(RaftError.ETIMEDOUT.getNumber());
+
+        final ArgumentCaptor<Runnable> timeout = ArgumentCaptor.forClass(Runnable.class);
+        Mockito.verify(scheduler).schedule(timeout.capture(), eq((long) this.opts.getDynamicHeartBeatTimeoutMs()),
+            eq(TimeUnit.MILLISECONDS));
+        assertSame(retry, r.getHeartbeatTimer());
+        Mockito.verifyZeroInteractions(rpc);
+
+        timeout.getValue().run();
+        Mockito.verify(rpc).appendEntries(eq(this.peerId.getEndpoint()), eq(createEmptyEntriesRequest(true)),
+            eq(this.opts.getElectionTimeoutMs() / 2), Mockito.any());
+    }
+
+    @Test
+    public void testHeartbeatRejectionDoesNotRetryInlineWhenSchedulingFails() {
+        final Scheduler scheduler = Mockito.mock(Scheduler.class);
+        Mockito.doThrow(new RejectedExecutionException()).when(scheduler)
+            .schedule(Mockito.any(Runnable.class), Mockito.anyLong(), eq(TimeUnit.MILLISECONDS));
+        final Replicator r = heartbeatReplicator(scheduler, true);
+
+        r.id.setError(RaftError.ETIMEDOUT.getNumber());
+
+        Mockito.verify(scheduler).schedule(Mockito.any(Runnable.class), Mockito.anyLong(), eq(TimeUnit.MILLISECONDS));
+        Mockito.verifyZeroInteractions(r.getOpts().getRaftRpcService());
+    }
+
+    @Test
+    public void testHeartbeatTimerFailureStillFallsBackAfterRpcError() {
+        final Scheduler scheduler = Mockito.mock(Scheduler.class);
+        Mockito.doThrow(new RejectedExecutionException()).when(scheduler)
+            .schedule(Mockito.any(Runnable.class), Mockito.anyLong(), eq(TimeUnit.MILLISECONDS));
+        final Replicator r = heartbeatReplicator(scheduler, false);
+
+        Replicator.onHeartbeatReturned(r.id, new Status(-1, "test"), createEmptyEntriesRequest(true), null,
+            Utils.monotonicMs());
+
+        Mockito.verify(r.getOpts().getRaftRpcService()).appendEntries(eq(this.peerId.getEndpoint()),
+            eq(createEmptyEntriesRequest(true)), eq(this.opts.getElectionTimeoutMs() / 2), Mockito.any());
     }
 
     @Test

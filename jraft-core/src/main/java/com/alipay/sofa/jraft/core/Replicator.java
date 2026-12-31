@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -610,12 +611,18 @@ public class Replicator implements ThreadId.OnError {
 
     private void startHeartbeatTimer(final long startMs) {
         final long dueTime = startMs + this.options.getDynamicHeartBeatTimeoutMs();
+        if (!scheduleHeartbeat(dueTime - Utils.nowMs())) {
+            onTimeout(this.id);
+        }
+    }
+
+    private boolean scheduleHeartbeat(final long delayMs) {
         try {
-            this.heartbeatTimer = this.timerManager.schedule(() -> onTimeout(this.id), dueTime - Utils.nowMs(),
-                TimeUnit.MILLISECONDS);
+            this.heartbeatTimer = this.timerManager.schedule(() -> onTimeout(this.id), delayMs, TimeUnit.MILLISECONDS);
+            return true;
         } catch (final Exception e) {
             LOG.error("Replicator {} fail to schedule heartbeat timer ", this, e);
-            onTimeout(this.id);
+            return false;
         }
     }
 
@@ -1061,6 +1068,10 @@ public class Replicator implements ThreadId.OnError {
         }
     }
 
+    void submitHeartbeat(final Runnable task) {
+        RpcUtils.runInThread(task);
+    }
+
     @Override
     public void onError(final ThreadId id, final Object data, final int errorCode) {
         final Replicator r = (Replicator) data;
@@ -1099,7 +1110,13 @@ public class Replicator implements ThreadId.OnError {
                 r.destroy();
             }
         } else if (errorCode == RaftError.ETIMEDOUT.getNumber()) {
-            RpcUtils.runInThread(() -> sendHeartbeat(id));
+            try {
+                r.submitHeartbeat(() -> sendHeartbeat(id));
+            } catch (final RejectedExecutionException e) {
+                LOG.warn("Fail to submit heartbeat task for replicator {}, retry later.", r, e);
+                // Falling back to onTimeout here would recurse if the scheduler also rejects.
+                r.scheduleHeartbeat(r.options.getDynamicHeartBeatTimeoutMs());
+            }
         } else {
             // noinspection ConstantConditions
             Requires.requireTrue(false, "Unknown error code " + errorCode + " for replicator: " + r);
