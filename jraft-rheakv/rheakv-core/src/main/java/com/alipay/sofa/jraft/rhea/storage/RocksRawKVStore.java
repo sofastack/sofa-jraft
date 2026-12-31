@@ -77,6 +77,7 @@ import com.alipay.sofa.jraft.rhea.util.ByteArray;
 import com.alipay.sofa.jraft.rhea.util.Lists;
 import com.alipay.sofa.jraft.rhea.util.Maps;
 import com.alipay.sofa.jraft.rhea.util.Partitions;
+import com.alipay.sofa.jraft.rhea.util.RegionHelper;
 import com.alipay.sofa.jraft.rhea.util.StackTraceUtil;
 import com.alipay.sofa.jraft.rhea.util.concurrent.DistributedLock;
 import com.alipay.sofa.jraft.util.Bits;
@@ -95,6 +96,7 @@ import com.codahale.metrics.Timer;
  *
  * @author dennis
  * @author jiachun.fjc
+ * @author Perfloop
  */
 public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements Describer {
 
@@ -1412,6 +1414,7 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
                         long count = 0;
                         for (;;) {
                             if (!it.isValid()) {
+                                it.status();
                                 break;
                             }
                             final byte[] key = it.key();
@@ -1458,7 +1461,7 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
                 final ColumnFamilyHandle columnFamilyHandle = findColumnFamilyHandle(sstColumnFamily);
                 try (final IngestExternalFileOptions ingestOptions = new IngestExternalFileOptions()) {
                     if (FileUtils.sizeOf(sstFile) == 0L) {
-                        return;
+                        continue;
                     }
                     final String filePath = sstFile.getAbsolutePath();
                     LOG.info("Start ingest sst file {}.", filePath);
@@ -1610,18 +1613,54 @@ public class RocksRawKVStore extends BatchRawKVStore<RocksDBOptions> implements 
         }
     }
 
-    void readSstSnapshot(final String snapshotPath) {
+    void readSstSnapshot(final String snapshotPath, final Region region) {
         final Timer.Context timeCtx = getTimeContext("READ_SST_SNAPSHOT");
         final Lock readLock = this.readWriteLock.readLock();
         readLock.lock();
         try {
             final EnumMap<SstColumnFamily, File> sstFileTable = getSstFileTable(snapshotPath);
+            for (final File file : sstFileTable.values()) {
+                if (!file.isFile()) {
+                    throw new StorageException("Missing sst file: " + file);
+                }
+            }
+            clearRegion(region);
             ingestSstFiles(sstFileTable);
         } catch (final Exception e) {
-            throw new StorageException("Fail to write sst snapshot at path: " + snapshotPath, e);
+            throw new StorageException("Fail to read sst snapshot at path: " + snapshotPath, e);
         } finally {
             readLock.unlock();
             timeCtx.stop();
+        }
+    }
+
+    private void clearRegion(final Region region) throws RocksDBException {
+        final byte[] startKey = BytesUtil.nullToEmpty(region.getStartKey());
+        final byte[] endKey = region.getEndKey();
+        try (final WriteBatch batch = new WriteBatch()) {
+            for (final SstColumnFamily family : SstColumnFamily.values()) {
+                final ColumnFamilyHandle handle = findColumnFamilyHandle(family);
+                // Avoid range tombstones (and flushes on ingestion) on an empty store.
+                try (final RocksIterator it = this.db.newIterator(handle)) {
+                    if (endKey == null) {
+                        it.seekToLast();
+                    } else {
+                        it.seek(startKey);
+                    }
+                    if (!it.isValid()) {
+                        it.status();
+                        continue;
+                    }
+                    final byte[] key = it.key();
+                    if (RegionHelper.isKeyInRegion(key, region)) {
+                        // RocksDB needs an exclusive upper bound even for the last region.
+                        batch.deleteRange(handle, startKey, endKey == null ? BytesUtil.nextBytes(key) : endKey);
+                    }
+                }
+            }
+            if (batch.count() > 0) {
+                this.db.write(this.writeOptions, batch);
+            }
         }
     }
 

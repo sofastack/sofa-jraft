@@ -69,7 +69,7 @@ public class RocksKVStoreSnapshotFile extends AbstractKVStoreSnapshotFile {
                 throw new StorageException("Invalid snapshot region: " + snapshotRegion + " current region is: "
                                            + region);
             }
-            this.kvStore.readSstSnapshot(snapshotPath);
+            this.kvStore.readSstSnapshot(snapshotPath, region);
             return;
         }
         if (this.kvStore.isFastSnapshot()) {

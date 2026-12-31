@@ -229,8 +229,9 @@ public class KVStateMachineTest {
         }
 
         @Override
-        void doSnapshotLoad(MemoryKVStoreSnapshotFile snapshotFile, String snapshotPath) throws Exception {
-            super.doSnapshotLoad(snapshotFile, snapshotPath);
+        void doSnapshotLoad(MemoryKVStoreSnapshotFile snapshotFile, String snapshotPath, Region region)
+                                                                                                       throws Exception {
+            super.doSnapshotLoad(snapshotFile, snapshotPath, region);
             final PutIndex p = snapshotFile.readFromFile(snapshotPath, "putIndex", PutIndex.class);
             this.putIndex = p.data();
         }
