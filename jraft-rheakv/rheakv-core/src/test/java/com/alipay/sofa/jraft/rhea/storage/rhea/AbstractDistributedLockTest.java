@@ -95,6 +95,22 @@ public abstract class AbstractDistributedLockTest extends RheaKVTestCluster {
         ExecutorServiceHelper.shutdownAndAwaitTermination(watchdog);
     }
 
+    private void lockKeepLeaseReuseTest(final RheaKVStore store) throws Exception {
+        final String lockKey = "lockKeepLeaseReuseTest";
+        final ScheduledExecutorService watchdog = Executors.newScheduledThreadPool(2);
+        final DistributedLock<byte[]> lock = store.getDistributedLock(lockKey, 1, TimeUnit.SECONDS, watchdog);
+        assertNotNull(lock);
+        // the lease must be kept on every use of the same lock object
+        for (int i = 0; i < 2; i++) {
+            assertTrue(lock.tryLock());
+            Thread.sleep(2000);
+            Future<Boolean> f = EXECUTOR.submit(() -> store.getDistributedLock(lockKey, 3, TimeUnit.SECONDS).tryLock());
+            Assert.assertTrue(!f.get());
+            lock.unlock();
+        }
+        ExecutorServiceHelper.shutdownAndAwaitTermination(watchdog);
+    }
+
     private void reentrantLockTest(final RheaKVStore store) throws Exception {
         final String lockKey = "reentrantLockTest";
         final DistributedLock<byte[]> lock = store.getDistributedLock(lockKey, 3, TimeUnit.SECONDS);
@@ -194,6 +210,16 @@ public abstract class AbstractDistributedLockTest extends RheaKVTestCluster {
     @Test
     public void lockKeepLeaseByFollowerTest() throws Exception {
         lockKeepLeaseTest(getRandomFollowerStore());
+    }
+
+    @Test
+    public void lockKeepLeaseReuseByLeaderTest() throws Exception {
+        lockKeepLeaseReuseTest(getRandomLeaderStore());
+    }
+
+    @Test
+    public void lockKeepLeaseReuseByFollowerTest() throws Exception {
+        lockKeepLeaseReuseTest(getRandomFollowerStore());
     }
 
     @Test

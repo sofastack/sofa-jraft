@@ -36,12 +36,16 @@ import com.alipay.sofa.jraft.rhea.util.concurrent.DistributedLock;
  */
 class DefaultDistributedLock extends DistributedLock<byte[]> {
 
-    private static final Logger         LOG                = LoggerFactory.getLogger(DefaultDistributedLock.class);
+    private static final Logger      LOG            = LoggerFactory.getLogger(DefaultDistributedLock.class);
 
-    private final DefaultRheaKVStore    rheaKVStore;
+    private final DefaultRheaKVStore rheaKVStore;
 
-    private volatile ScheduledFuture<?> watchdogFuture;
-    private volatile boolean            mayCancelIfRunning = false;
+    // Renewal callbacks can run on the raft apply thread, so they must not wait for a monitor that user code
+    // can hold, i.e. that of this lock object.
+    private final Object             renewalMonitor = new Object();
+    // The latest lease renewal, guarded by renewalMonitor. It is kept after it has been cancelled, so that a
+    // late reply from an older acquisition can't start a new one.
+    private LeaseRenewal             leaseRenewal;
 
     protected DefaultDistributedLock(byte[] target, long lease, TimeUnit unit, ScheduledExecutorService watchdog,
                                      DefaultRheaKVStore rheaKVStore) {
@@ -53,6 +57,8 @@ class DefaultDistributedLock extends DistributedLock<byte[]> {
     public void unlock() {
         final byte[] internalKey = getInternalKey();
         final Acquirer acquirer = getAcquirer();
+        // if the release fails there is no reply to take the token from
+        final long fencingToken = acquirer.getFencingToken();
         try {
             final Owner owner = this.rheaKVStore.releaseLockWith(internalKey, acquirer).get();
             updateOwner(owner);
@@ -62,14 +68,14 @@ class DefaultDistributedLock extends DistributedLock<byte[]> {
                 throw new InvalidLockAcquirerException(message);
             }
             if (owner.getAcquires() <= 0) {
-                tryCancelScheduling();
+                tryCancelScheduling(owner.getFencingToken());
             }
         } catch (final InvalidLockAcquirerException e) {
             LOG.error("Fail to unlock, {}.", StackTraceUtil.stackTrace(e));
             ThrowUtil.throwException(e);
         } catch (final Throwable t) {
             LOG.error("Fail to unlock: {}, will cancel scheduling, {}.", acquirer, StackTraceUtil.stackTrace(t));
-            tryCancelScheduling();
+            tryCancelScheduling(fencingToken);
             ThrowUtil.throwException(t);
         }
     }
@@ -94,50 +100,90 @@ class DefaultDistributedLock extends DistributedLock<byte[]> {
             return owner;
         }
         // schedule keeping lease
-        if (this.watchdogFuture == null) {
-            synchronized (this) {
-                if (this.watchdogFuture == null) {
-                    final long period = (acquirer.getLeaseMillis() / 3) << 1;
-                    this.watchdogFuture = scheduleKeepingLease(watchdog, internalKey, acquirer, period);
-                }
-            }
-        }
+        final long period = (acquirer.getLeaseMillis() / 3) << 1;
+        tryScheduleKeepingLease(watchdog, internalKey, acquirer, owner.getFencingToken(), period);
         return owner;
     }
 
+    private void tryScheduleKeepingLease(final ScheduledExecutorService watchdog, final byte[] key,
+                                         final Acquirer acquirer, final long fencingToken, final long period) {
+        synchronized (this.renewalMonitor) {
+            final LeaseRenewal current = this.leaseRenewal;
+            if (current != null) {
+                if (fencingToken < current.fencingToken) {
+                    // a late reply from an older acquisition
+                    return;
+                }
+                if (fencingToken == current.fencingToken && !current.cancelled) {
+                    // reentrant, the lease is already being kept
+                    return;
+                }
+                tryCancelScheduling(current);
+            }
+            final LeaseRenewal renewal = new LeaseRenewal(fencingToken);
+            renewal.future = scheduleKeepingLease(watchdog, key, acquirer, renewal, period);
+            this.leaseRenewal = renewal;
+        }
+    }
+
     private ScheduledFuture<?> scheduleKeepingLease(final ScheduledExecutorService watchdog, final byte[] key,
-                                                    final Acquirer acquirer, final long period) {
+                                                    final Acquirer acquirer, final LeaseRenewal renewal,
+                                                    final long period) {
         return watchdog.scheduleAtFixedRate(() -> {
             try {
-                if (this.mayCancelIfRunning) {
+                if (renewal.cancelled) {
                     // last time fail to cancel
-                    tryCancelScheduling();
+                    tryCancelScheduling(renewal);
                     return;
                 }
                 this.rheaKVStore.tryLockWith(key, true, acquirer).whenComplete((result, throwable) -> {
                     if (throwable != null) {
                         LOG.error("Fail to keeping lease with lock: {}, {}.", acquirer, StackTraceUtil.stackTrace(throwable));
-                        tryCancelScheduling();
+                        tryCancelScheduling(renewal);
                         return;
                     }
                     if (!result.isSuccess()) {
                         LOG.warn("Fail to keeping lease with lock: {}, and result detail is: {}.", acquirer, result);
-                        tryCancelScheduling();
+                        tryCancelScheduling(renewal);
                         return;
                     }
                     LOG.debug("Keeping lease with lock: {}.", acquirer);
                 });
             } catch (final Throwable t) {
                 LOG.error("Fail to keeping lease with lock: {}, {}.", acquirer, StackTraceUtil.stackTrace(t));
-                tryCancelScheduling();
+                tryCancelScheduling(renewal);
             }
         }, period, period, TimeUnit.MILLISECONDS);
     }
 
-    private void tryCancelScheduling() {
-        if (this.watchdogFuture != null) {
-            this.mayCancelIfRunning = true;
-            this.watchdogFuture.cancel(true);
+    private void tryCancelScheduling(final long fencingToken) {
+        synchronized (this.renewalMonitor) {
+            final LeaseRenewal current = this.leaseRenewal;
+            if (current != null && current.fencingToken == fencingToken) {
+                tryCancelScheduling(current);
+            }
+        }
+    }
+
+    private void tryCancelScheduling(final LeaseRenewal renewal) {
+        synchronized (this.renewalMonitor) {
+            renewal.cancelled = true;
+            renewal.future.cancel(true);
+        }
+    }
+
+    /**
+     * The scheduled lease renewal of one acquisition.
+     */
+    private static final class LeaseRenewal {
+
+        private final long         fencingToken;
+        // assigned under renewalMonitor, before anyone can cancel this renewal
+        private ScheduledFuture<?> future;
+        private volatile boolean   cancelled;
+
+        private LeaseRenewal(final long fencingToken) {
+            this.fencingToken = fencingToken;
         }
     }
 }
